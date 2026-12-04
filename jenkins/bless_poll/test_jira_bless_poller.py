@@ -47,7 +47,7 @@ def _make_parsed_args(**overrides):
         root=None, dry_run=False, bless_dry_run=False,
         tickets=None, test_connection=False, user=None, action=None,
         no_transition=False, close_ticket=None, comment=None,
-        dump_transitions=None,
+        dump_transitions=None, pes_file=None,
     )
     defaults.update(overrides)
     return argparse.Namespace(**defaults)
@@ -273,6 +273,14 @@ class TestBuildBlessCmd(unittest.TestCase):
         cmd = jbp.build_bless_cmd("e3sm_developer_next_gnu", ["ERS*"], "both", excludes=None)
         self.assertNotIn("--exclude", cmd)
 
+    def test_pes_file_added_to_command(self):
+        cmd = jbp.build_bless_cmd("e3sm_developer_next_gnu", ["ERS*"], "both", pes_file="/p/pes.xml")
+        self.assertEqual(cmd[cmd.index("--pes-file") + 1], "/p/pes.xml")
+
+    def test_no_pes_file_omits_flag(self):
+        cmd = jbp.build_bless_cmd("e3sm_developer_next_gnu", ["ERS*"], "both")
+        self.assertNotIn("--pes-file", cmd)
+
 ###############################################################################
 class TestProcessAction(unittest.TestCase):
 ###############################################################################
@@ -448,6 +456,20 @@ class TestInvokeBless(unittest.TestCase):
             jbp._invoke_bless(self._SUITE, ["ERS*"], "both", "/root/J", "", excludes=["ERS_Ls*"])
         kwargs = mock_fn.call_args[1]
         self.assertEqual(kwargs["exclude"], ["ERS_Ls*"])
+
+    def test_cime_pes_file_forwarded(self):
+        cm, mock_fn = self._mock_cime(return_value=True)
+        with cm, patch.object(jbp, "_setup_cime_path", return_value=True):
+            jbp._invoke_bless(self._SUITE, ["ERS*"], "both", "/root/J", "", pes_file="/p/pes.xml")
+        self.assertEqual(mock_fn.call_args[1]["pes_file"], "/p/pes.xml")
+
+    def test_subprocess_pes_file_forwarded(self):
+        mock_result = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(jbp, "_setup_cime_path", return_value=False), \
+             patch("subprocess.run", return_value=mock_result) as mock_run:
+            jbp._invoke_bless(self._SUITE, ["ERS*"], "both", "/root/J", "", pes_file="/p/pes.xml")
+        cmd = mock_run.call_args[0][0]
+        self.assertEqual(cmd[cmd.index("--pes-file") + 1], "/p/pes.xml")
 
     def test_subprocess_fallback_with_excludes(self):
         mock_result = MagicMock(returncode=0, stdout="", stderr="")
@@ -878,11 +900,12 @@ class TestDirectActionMode(unittest.TestCase):
     def _run_main_with_action(self, action_str, **ns_overrides):
         """Run _main_func with --action set, return what process_action received."""
         captured = {}
-        def fake_process(action, indent, dry_run, bless_dry_run, root):
+        def fake_process(action, indent, dry_run, bless_dry_run, root, pes_file=None):
             captured["action"]       = action
             captured["dry_run"]      = dry_run
             captured["bless_dry_run"]= bless_dry_run
             captured["root"]         = root
+            captured["pes_file"]     = pes_file
             return True
 
         args = _make_parsed_args(action=action_str, root=self._ROOT, **ns_overrides)
@@ -900,6 +923,29 @@ class TestDirectActionMode(unittest.TestCase):
     def test_action_mode_passes_root(self):
         captured = self._run_main_with_action("e3sm_developer_next_gnu, BOTH, ERS*")
         self.assertEqual(captured["root"], self._ROOT)
+
+    def test_action_mode_forwards_pes_file(self):
+        captured = self._run_main_with_action("e3sm_developer_next_gnu, BOTH, ERS*", pes_file="/p/pes.xml")
+        self.assertEqual(captured["pes_file"], "/p/pes.xml")
+
+    def test_poll_mode_forwards_pes_file(self):
+        args = _make_parsed_args(root=self._ROOT, pes_file="/p/pes.xml")
+        with patch.object(jbp, "parse_command_line", return_value=args), \
+             patch.object(jbp, "poll_jira_bless", return_value=True) as mock_poll, \
+             patch("sys.exit"):
+            jbp._main_func("test")
+        self.assertEqual(mock_poll.call_args[1]["pes_file"], "/p/pes.xml")
+
+    def test_poll_forwards_pes_file_to_process_action(self):
+        issues = [_make_issue("SES-1", "mappy", "e3sm_developer_next_gnu, BOTH, ERS*")]
+        with patch.object(jbp, "_auth_headers", return_value={}), \
+             patch.object(jbp, "discover_field_ids", return_value=FAKE_FIELD_MAP), \
+             patch.object(jbp, "search_issues", return_value=issues), \
+             patch.object(jbp, "process_action", return_value=True) as mock_pa, \
+             patch.object(jbp, "add_comment", return_value=None), \
+             patch.object(jbp, "transition_issue", return_value="done"):
+            jbp.poll_jira_bless("u@e.com", "tok", "mappy", False, "/a/b", pes_file="/p/pes.xml")
+        self.assertEqual(mock_pa.call_args[1]["pes_file"], "/p/pes.xml")
 
     def test_action_mode_forwards_dry_run(self):
         captured = self._run_main_with_action("e3sm_developer_next_gnu, BOTH, ERS*", dry_run=True)

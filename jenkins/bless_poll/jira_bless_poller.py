@@ -563,7 +563,7 @@ def parse_suite(suite):
     return test_id, compiler
 
 ###############################################################################
-def build_bless_cmd(suite, cases, action, root=None, bless_dry_run=False, excludes=None):
+def build_bless_cmd(suite, cases, action, root=None, bless_dry_run=False, excludes=None, pes_file=None):
 ###############################################################################
     """
     Return the bless_test_results argv list for one test suite.
@@ -573,6 +573,7 @@ def build_bless_cmd(suite, cases, action, root=None, bless_dry_run=False, exclud
     If root is provided it is passed as -r <root>.
     If excludes is provided, adds --exclude args for each exclude pattern.
     If bless_dry_run is True, --dry-run is appended.
+    If pes_file is provided it is passed as --pes-file <pes_file>.
     """
     test_id, compiler = parse_suite(suite)
     cmd = [BLESS_SCRIPT, "-t", test_id, "-c", compiler, "-f"]
@@ -589,10 +590,12 @@ def build_bless_cmd(suite, cases, action, root=None, bless_dry_run=False, exclud
         cmd.append("-n")
     if bless_dry_run:
         cmd.append("--dry-run")
+    if pes_file:
+        cmd += ["--pes-file", pes_file]
     return cmd
 
 ###############################################################################
-def _invoke_bless(suite, cases, action, root, indent, bless_dry_run=False, excludes=None):
+def _invoke_bless(suite, cases, action, root, indent, bless_dry_run=False, excludes=None, pes_file=None):
 ###############################################################################
     """
     Run bless_test_results for one test suite, using the CIME Python API when
@@ -626,6 +629,7 @@ def _invoke_bless(suite, cases, action, root, indent, bless_dry_run=False, exclu
                 bless_tests=None if cases == ["*"] else cases,
                 exclude=excludes,
                 dry_run=bless_dry_run,
+                pes_file=pes_file,
             )
             print(f"{indent}=============== BLESS_TEST_RESULT OUTPUT ENDS HERE ==================")
             return success
@@ -639,7 +643,8 @@ def _invoke_bless(suite, cases, action, root, indent, bless_dry_run=False, exclu
 
     # Subprocess fallback
     print(f"{indent}CIME import failed, invoking through shell!")
-    cmd = build_bless_cmd(suite, cases, action, root=root, bless_dry_run=bless_dry_run, excludes=excludes)
+    cmd = build_bless_cmd(suite, cases, action, root=root, bless_dry_run=bless_dry_run, excludes=excludes,
+                          pes_file=pes_file)
     result = subprocess.run(cmd, capture_output=True, text=True)
     output = (result.stdout + result.stderr).strip()
     if output:
@@ -764,7 +769,7 @@ def test_connection(email, token):
         return False
 
 ###############################################################################
-def process_action(action, indent="", dry_run=False, bless_dry_run=False, root=None):
+def process_action(action, indent="", dry_run=False, bless_dry_run=False, root=None, pes_file=None):
 ###############################################################################
     """
     Parse and execute a single bless action string of the form:
@@ -802,7 +807,8 @@ def process_action(action, indent="", dry_run=False, bless_dry_run=False, root=N
 
     # Parse early so we can validate and display before running
     try:
-        cmd = build_bless_cmd(suite, cases, task, root=root, bless_dry_run=bless_dry_run, excludes=excludes)
+        cmd = build_bless_cmd(suite, cases, task, root=root, bless_dry_run=bless_dry_run, excludes=excludes,
+                              pes_file=pes_file)
     except ValueError as exc:
         print(f"{indent}ERROR: {exc}")
         return False
@@ -813,7 +819,8 @@ def process_action(action, indent="", dry_run=False, bless_dry_run=False, root=N
 
     label = "BLESS-DRY-RUN" if bless_dry_run else "Running"
     print(f"{indent}{label}: {' '.join(cmd)}")
-    success = _invoke_bless(suite, cases, task, root, indent + "  ", bless_dry_run=bless_dry_run, excludes=excludes)
+    success = _invoke_bless(suite, cases, task, root, indent + "  ", bless_dry_run=bless_dry_run, excludes=excludes,
+                            pes_file=pes_file)
     if not success:
         print(f"{indent}ERROR: bless_test_results failed for {suite}")
     else:
@@ -821,7 +828,8 @@ def process_action(action, indent="", dry_run=False, bless_dry_run=False, root=N
     return success
 
 ###############################################################################
-def poll_jira_bless(email, token, machine, dry_run, root, bless_dry_run=False, tickets=None, no_transition=False):
+def poll_jira_bless(email, token, machine, dry_run, root, bless_dry_run=False, tickets=None, no_transition=False,
+                    pes_file=None):
 ###############################################################################
 
     headers = _auth_headers(email, token)
@@ -893,7 +901,8 @@ def poll_jira_bless(email, token, machine, dry_run, root, bless_dry_run=False, t
                     print(f"{indent}Processing action: {action}")
 
                     success = process_action(action, indent + "  ", dry_run=dry_run,
-                                            bless_dry_run=bless_dry_run, root=root)
+                                            bless_dry_run=bless_dry_run, root=root,
+                                            pes_file=pes_file)
                     if success:
                         ticket_successes += 1
                     else:
@@ -1052,6 +1061,14 @@ OR
     )
 
     parser.add_argument(
+        "--pes-file",
+        default=None,
+        metavar="PATH",
+        help="Full pathname of an optional pes specification file, passed through to "
+             "bless_test_results via --pes-file (used when cases must be created to bless namelists).",
+    )
+
+    parser.add_argument(
         "-u", "--user",
         default=None,
         help="Jenkins user name. When the root directory is derived automatically it will "
@@ -1124,7 +1141,8 @@ def _main_func(description):
 
         if args.action:
             success = process_action(args.action, "", dry_run=args.dry_run,
-                                     bless_dry_run=args.bless_dry_run, root=args.root)
+                                     bless_dry_run=args.bless_dry_run, root=args.root,
+                                     pes_file=args.pes_file)
         else:
             success = poll_jira_bless(**{k: v for k, v in vars(args).items()
                                          if k not in ("test_connection", "user", "action",
