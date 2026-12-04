@@ -104,7 +104,7 @@ def _setup_cime_path():
     return False
 
 ###############################################################################
-def _resolve_root(machine):
+def _resolve_root(machine, user=None):
 ###############################################################################
     """
     Determine the bless root directory for *machine* using the following
@@ -114,31 +114,48 @@ def _resolve_root(machine):
        append "J".
     2. MACHINE_ROOTS dict: hard-coded fallback values.
     3. Return None (caller must error out or require --root).
+
+    Pass user if using test results that were run under a different user.
     """
     machine_key = machine.lower()
 
-    # 1. Try CIME
+    # Try CIME
+    root = None
     if _setup_cime_path():
         try:
             from CIME.XML.machines import Machines
             m = Machines(machine=machine_key)
             output_root = m.get_value("CIME_OUTPUT_ROOT")
             if output_root:
-                print(f"Found working CIME machine {machine_key}, using root {output_root}/J")
-                return str(pathlib.Path(output_root) / "J")
+                print(f"Found working CIME machine {machine_key}")
+                root = str(pathlib.Path(output_root) / "J")
+
         except Exception:
             pass
 
-    else:
+    # Try hard-coded fallback
+    if root is None:
         print("WARNING: Could not import CIME, guessing root")
 
-    # 2. Hard-coded fallback
-    if machine_key in MACHINE_ROOTS:
-        root = MACHINE_ROOTS[machine_key]
-        print(f"Guessing root {root}")
-        return root
+        if machine_key in MACHINE_ROOTS:
+            root = MACHINE_ROOTS[machine_key]
+            print(f"Guessing root from MACHINE_ROOTs for {machine_key}")
+        else:
+            # We must know the root and have no additional ways to guess
+            print(f"ERROR: could not determine a root directory for machine {machine}. "
+                  f"CIME lookup failed and machine is not in the built-in table "
+                  f"({list(MACHINE_ROOTS.keys())}). Use -r/--root to specify one.")
+            sys.exit(1)
 
-    return None
+    # Substitute user if asked to do so
+    if user:
+        myself = getpass.getuser()
+        root = root.replace(myself, user)
+
+    # Inform
+    print(f"ROOT IS: {root}")
+
+    return root
 
 ###############################################################################
 def _ssl_ctx():
@@ -200,6 +217,7 @@ def _http(method, path, headers, payload=None, params=None,
     req  = urllib.request.Request(url, data=data, headers=headers, method=method)
 
     for attempt in range(1, max_attempts + 1):
+        err = "unknown"
         try:
             with urllib.request.urlopen(req, context=_ssl_ctx()) as resp:
                 body = resp.read()
@@ -1102,15 +1120,7 @@ def _main_func(description):
                               comment_text=args.comment, no_transition=args.no_transition)
     else:
         if args.root is None:
-            args.root = _resolve_root(args.machine)
-        if args.root is None:
-            print(f"ERROR: could not determine a root directory for machine {args.machine!r}. "
-                  f"CIME lookup failed and machine is not in the built-in table "
-                  f"({list(MACHINE_ROOTS.keys())}). Use -r/--root to specify one.")
-            sys.exit(1)
-        if args.user is not None:
-            current_user = getpass.getuser()
-            args.root = args.root.replace(current_user, args.user)
+            args.root = _resolve_root(args.machine, user=args.user)
 
         if args.action:
             success = process_action(args.action, "", dry_run=args.dry_run,
