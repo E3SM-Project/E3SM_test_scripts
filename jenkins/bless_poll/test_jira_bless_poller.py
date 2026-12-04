@@ -575,67 +575,47 @@ class TestInvokeBless(unittest.TestCase):
 class TestUserSubstitution(unittest.TestCase):
 ###############################################################################
 
-    def _run_main(self, extra_args, root_from_resolve, user=None):
-        """
-        Exercise _main_func's user-substitution logic without real Jira or bless.
-        Returns the root that would be passed to poll_jira_bless.
-        """
-        base_args = ["prog", "-e", "e@e.com", "-t", "tok", "-m", "mappy"]
-        if user:
-            base_args += ["-u", user]
-        base_args += extra_args
-
-        captured = {}
-        def fake_poll(**kwargs):
-            captured.update(kwargs)
-            return True
-
-        with patch.object(jbp, "parse_command_line",
-                          return_value=_make_namespace(base_args, root_from_resolve)), \
-             patch.object(jbp, "_resolve_root", return_value=root_from_resolve), \
-             patch.object(jbp, "poll_jira_bless", side_effect=fake_poll), \
-             patch("sys.exit"):
-            jbp._main_func("test")
-
-        return captured.get("root")
+    def _resolve_with_machine_root(self, machine_root, user):
+        """Run _resolve_root with CIME unavailable and MACHINE_ROOTS['mappy'] = machine_root."""
+        with patch.object(jbp, "_setup_cime_path", return_value=False), \
+             patch.dict(jbp.MACHINE_ROOTS, {"mappy": machine_root}):
+            return jbp._resolve_root("mappy", user=user)
 
     def test_user_replaces_current_user_in_root(self):
         current = getpass.getuser()
-        root = f"/home/{current}/scratch/J"
-        with patch("getpass.getuser", return_value=current), \
-             patch.object(jbp, "_resolve_root", return_value=root), \
-             patch.object(jbp, "poll_jira_bless", return_value=True) as mock_poll, \
-             patch("sys.exit"):
-            args = _make_parsed_args(root=root, user="e3sm-jenkins")
-            with patch.object(jbp, "parse_command_line", return_value=args):
-                jbp._main_func("test")
-        actual_root = mock_poll.call_args[1]["root"]
-        self.assertEqual(actual_root, f"/home/e3sm-jenkins/scratch/J")
+        root = self._resolve_with_machine_root(f"/home/{current}/scratch/J", user="e3sm-jenkins")
+        self.assertEqual(root, "/home/e3sm-jenkins/scratch/J")
 
     def test_no_user_leaves_root_unchanged(self):
         current = getpass.getuser()
-        root = f"/home/{current}/scratch/J"
-        with patch.object(jbp, "_resolve_root", return_value=root), \
-             patch.object(jbp, "poll_jira_bless", return_value=True) as mock_poll, \
-             patch("sys.exit"):
-            args = _make_parsed_args(root=root, user=None)
-            with patch.object(jbp, "parse_command_line", return_value=args):
-                jbp._main_func("test")
-        actual_root = mock_poll.call_args[1]["root"]
-        self.assertEqual(actual_root, root)
+        machine_root = f"/home/{current}/scratch/J"
+        root = self._resolve_with_machine_root(machine_root, user=None)
+        self.assertEqual(root, machine_root)
 
     def test_user_replaces_all_occurrences(self):
         current = getpass.getuser()
-        root = f"/home/{current}/data/{current}/J"
-        with patch("getpass.getuser", return_value=current), \
-             patch.object(jbp, "_resolve_root", return_value=root), \
+        root = self._resolve_with_machine_root(f"/home/{current}/data/{current}/J", user="jenkins")
+        self.assertEqual(root, "/home/jenkins/data/jenkins/J")
+
+    def test_main_passes_user_to_resolve_root(self):
+        with patch.object(jbp, "_resolve_root", return_value="/x/J") as mock_resolve, \
              patch.object(jbp, "poll_jira_bless", return_value=True) as mock_poll, \
              patch("sys.exit"):
-            args = _make_parsed_args(root=root, user="jenkins")
+            args = _make_parsed_args(root=None, user="jenkins")
             with patch.object(jbp, "parse_command_line", return_value=args):
                 jbp._main_func("test")
-        actual_root = mock_poll.call_args[1]["root"]
-        self.assertEqual(actual_root, "/home/jenkins/data/jenkins/J")
+        mock_resolve.assert_called_once_with("mappy", user="jenkins")
+        self.assertEqual(mock_poll.call_args[1]["root"], "/x/J")
+
+    def test_main_explicit_root_skips_resolve(self):
+        with patch.object(jbp, "_resolve_root") as mock_resolve, \
+             patch.object(jbp, "poll_jira_bless", return_value=True) as mock_poll, \
+             patch("sys.exit"):
+            args = _make_parsed_args(root="/given/J", user="jenkins")
+            with patch.object(jbp, "parse_command_line", return_value=args):
+                jbp._main_func("test")
+        mock_resolve.assert_not_called()
+        self.assertEqual(mock_poll.call_args[1]["root"], "/given/J")
 
 ###############################################################################
 class TestResolveRoot(unittest.TestCase):
@@ -655,10 +635,21 @@ class TestResolveRoot(unittest.TestCase):
             root = jbp._resolve_root("mappy")
         self.assertEqual(root, jbp.MACHINE_ROOTS["mappy"])
 
-    def test_returns_none_for_unknown_machine_without_cime(self):
-        with patch.object(jbp, "_setup_cime_path", return_value=False):
-            root = jbp._resolve_root("unknownmachine")
-        self.assertIsNone(root)
+    def test_exits_for_unknown_machine_without_cime(self):
+        with patch.object(jbp, "_setup_cime_path", return_value=False), \
+             self.assertRaises(SystemExit) as cm:
+            jbp._resolve_root("unknownmachine")
+        self.assertEqual(cm.exception.code, 1)
+
+    def test_cime_root_gets_user_substituted(self):
+        current = getpass.getuser()
+        mock_machines = MagicMock()
+        mock_machines.return_value.get_value.return_value = f"/scratch/{current}"
+        with patch.dict("sys.modules", {"CIME": MagicMock(), "CIME.XML": MagicMock(),
+                                        "CIME.XML.machines": MagicMock(Machines=mock_machines)}), \
+             patch.object(jbp, "_setup_cime_path", return_value=True):
+            root = jbp._resolve_root("mappy", user="jenkins")
+        self.assertEqual(root, "/scratch/jenkins/J")
 
     def test_cime_exception_falls_back_to_machine_roots(self):
         mock_machines = MagicMock(side_effect=Exception("CIME exploded"))
