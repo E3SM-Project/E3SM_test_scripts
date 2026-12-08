@@ -181,9 +181,16 @@ class TestParseSuite(unittest.TestCase):
             jbp.parse_suite("e3sm_gnu")
 
     def test_three_parts_raises(self):
-        # Needs at least 4 parts: e3sm, testid, branch, compiler
+        # 'e3sm' alone is a prefix, not a suite name
         with self.assertRaises(ValueError):
             jbp.parse_suite("e3sm_next_gnu")
+
+    def test_non_e3sm_prefix_kept(self):
+        self.assertEqual(jbp.parse_suite("homme_integration_next_intel"),
+                         ("JNextHomme_integration", "intel"))
+
+    def test_three_part_non_e3sm_suite(self):
+        self.assertEqual(jbp.parse_suite("homme_next_intel"), ("JNextHomme", "intel"))
 
 ###############################################################################
 class TestBuildBlessCmd(unittest.TestCase):

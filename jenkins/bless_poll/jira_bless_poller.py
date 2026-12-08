@@ -530,36 +530,38 @@ def extract_machine_names(value):
 def parse_suite(suite):
 ###############################################################################
     """
-    Parse a suite name of the form e3sm_$testid_$branch_$compiler into
-    (test_id, compiler).
+    Parse a suite name of the form $suite_$branch_$compiler into (test_id, compiler).
 
     The compiler is the last underscore-separated word.
     The branch is the second-to-last word.
-    The test_id is everything between the leading 'e3sm_' prefix and '_$branch_$compiler'.
-    testid may itself contain underscores.
+    The suite is everything before '_$branch_$compiler' and may itself contain
+    underscores.
 
-    The returned test_id is formatted as 'J' + branch.capitalize() + testid.capitalize(),
-    matching the convention used by bless_test_results.
+    The returned test_id mirrors CIME's jenkins_generic_job convention:
+    'J' + branch.capitalize() + suite.replace('e3sm_', '').capitalize().
+    Only a literal 'e3sm_' prefix is stripped; other prefixes are kept.
 
     Examples:
-      'e3sm_developer_next_gnu'     -> ('JNextDeveloper', 'gnu')
-      'e3sm_eamxx_v3_main_oneapi'   -> ('JMainEamxx_v3', 'oneapi')
+      'e3sm_developer_next_gnu'       -> ('JNextDeveloper', 'gnu')
+      'e3sm_eamxx_v3_main_oneapi'     -> ('JMainEamxx_v3', 'oneapi')
+      'homme_integration_next_intel'  -> ('JNextHomme_integration', 'intel')
     """
     parts = suite.split("_")
-    # Need at least: e3sm, testid, branch, compiler (4 parts)
-    if len(parts) < 4:
+    # Need at least: suite, branch, compiler (3 parts)
+    if len(parts) < 3:
         raise ValueError(f"Suite name {suite!r} is too short to parse "
-                         f"(expected e3sm_<testid>_<branch>_<compiler>)")
+                         f"(expected <suite>_<branch>_<compiler>)")
 
-    compiler = parts[-1]
-    branch   = parts[-2]
-    # Everything between 'e3sm' prefix and '_branch_compiler'
-    testid   = "_".join(parts[1:-2])
+    compiler  = parts[-1]
+    branch    = parts[-2]
+    suite_id  = "_".join(parts[:-2])
+    if suite_id.startswith("e3sm_"):
+        suite_id = suite_id[len("e3sm_"):]
 
-    if not testid:
-        raise ValueError(f"Could not extract testid from suite name {suite!r}")
+    if not suite_id or suite_id == "e3sm":
+        raise ValueError(f"Could not extract suite id from suite name {suite!r}")
 
-    test_id = f"J{branch.capitalize()}{testid.capitalize()}"
+    test_id = f"J{branch.capitalize()}{suite_id.capitalize()}"
     return test_id, compiler
 
 ###############################################################################
