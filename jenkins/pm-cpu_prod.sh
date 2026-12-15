@@ -6,4 +6,4 @@ export CIME_MACHINE=pm-cpu
 export SCREAM_MACHINE=$CIME_MACHINE
 source $SCRIPTROOT/util/setup_common.sh
 
-$RUNSCRIPT -t e3sm_prod --compiler=intel -O master --baseline-compare
+$RUNSCRIPT -t e3sm_prod -j 4 --compiler=intel -O master --baseline-compare

@@ -7,7 +7,7 @@ export SCREAM_MACHINE=$CIME_MACHINE
 source $SCRIPTROOT/util/setup_common.sh
 
 exit_code=0
-$RUNSCRIPT -t e3sm_eamxx_v1 --compiler=gnugpu --baseline-compare || exit_code=1
+$RUNSCRIPT -t e3sm_eamxx_v1 -j 4 --compiler=gnugpu --baseline-compare || exit_code=1
 
 $RUNSCRIPT -t e3sm_eamxx_v1_long --compiler=gnugpu --baseline-compare || exit_code=1
 
