@@ -25,6 +25,11 @@ Phase 2: Run jenkins_script --use-existing-test-id <test-id>, which waits for
 
 The --timeout budget (default 23:00:00) covers both phases.
 
+Progress of phase 1 (READY/SUBMITTED/STATUS lines) is printed to stdout and
+also written to JENKINS_THROTTLE_<date> in --throttle-log-dir (default: the
+current directory, i.e. next to jenkins_script's JENKINS_<date> log), so it can
+be followed with tail -f by other members of the group.
+
 Example
 -------
   throttled_jenkins_job.py -t e3sm_developer --batch-build --compiler=gnu \\
@@ -166,6 +171,13 @@ def parse_command_line(argv, default_baseline):
         default=os.path.join(os.path.expanduser("~"), ".e3sm_jenkins_throttle.lock"),
         help="Lock file shared by concurrent throttled jobs of the same user, so "
         "they don't oversubscribe the queue together. Default: %(default)s",
+    )
+    thr.add_argument(
+        "--throttle-log-dir",
+        default=os.getcwd(),
+        help="Directory for the JENKINS_THROTTLE_<date> log of the build/submit "
+        "phase (also printed to stdout). Default: current directory, next to "
+        "jenkins_script's JENKINS_<date> log",
     )
     thr.add_argument(
         "--timeout",
@@ -598,6 +610,31 @@ def _kill_process_group(proc):
 
 
 ###############################################################################
+def _add_log_file(log_dir):
+    ###############################################################################
+    """
+    Also write this script's own log messages (not create_test's output) to
+    log_dir/JENKINS_THROTTLE_<date>, readable by the group, so the progress of
+    the build/submit phase can be followed with tail -f by other group members.
+    """
+    path = os.path.join(log_dir, f"JENKINS_THROTTLE_{time.strftime('%Y-%m-%d_%H%M%S')}")
+    try:
+        handler = logging.FileHandler(path)
+    except OSError as e:
+        logger.warning(f"WARNING: cannot write log file {path}: {e}")
+        return None
+
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    logging.getLogger().addHandler(handler)
+    try:
+        os.chmod(path, 0o664)
+    except OSError:
+        pass
+    logger.info(f"Logging build/submit progress to {path}")
+    return path
+
+
+###############################################################################
 def main(argv):
     ###############################################################################
     logging.basicConfig(
@@ -644,6 +681,7 @@ def main(argv):
         test_id_root = f"J{args.baseline_name.capitalize()}{test_suite.replace('e3sm_', '').capitalize()}"
         test_id = f"{test_id_root}{CIME.utils.get_timestamp()}"
 
+    _add_log_file(args.throttle_log_dir)
     logger.info(f"Throttled Jenkins job: suite={test_suite} machine={mach_name} compiler={compiler} test-id={test_id}")
 
     os.makedirs(scratch_root, exist_ok=True)
@@ -737,6 +775,7 @@ def main(argv):
         "--use-existing-test-id", test_id,
         "--timeout", phase2_timeout,
     ]
+    logger.info("Build/submit phase done. Waiting and CDash reporting continue in jenkins_script's JENKINS_<date> log")
     logger.info("Running: " + " ".join(cmd))
     return subprocess.call(cmd)
 
