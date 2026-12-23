@@ -25,10 +25,16 @@ else
   PATH_TO_JENKINS=$E3SMREPO/cime/scripts/Tools/jenkins_script
 fi
 
+# Drop-in replacement for RUNSCRIPT that feeds test jobs into a queue with a
+# per-user job limit (e.g. debug). See util/throttled_jenkins_job.py
+PATH_TO_THROTTLED=$SCRIPTROOT/util/throttled_jenkins_job.py
+
 if [ -z "$DEBUG" ]; then
   export RUNSCRIPT=$PATH_TO_JENKINS
+  export THROTTLED_RUNSCRIPT=$PATH_TO_THROTTLED
 else
   export RUNSCRIPT="echo $PATH_TO_JENKINS"
+  export THROTTLED_RUNSCRIPT="echo $PATH_TO_THROTTLED"
 fi
 chmod -R a+rX $E3SMREPO || echo "Some chmods failed"
 
