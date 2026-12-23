@@ -17,11 +17,16 @@ Phase 1: Run create_test with --no-run. Cases are created and built exactly as
              fit: too many nodes, a past runtime too close to the queue's max
              walltime, or the test resubmits itself (its follow-on jobs would
              not be throttled).
-         Ready tests are fed to the throttled queue longest-first.
+         Ready tests are fed to the throttled queue longest-first. If sbatch
+         refuses a job because the queue is full, the test is retried when a
+         slot frees up (never failed). If the throttled queue refuses it for any
+         other policy reason, it is resubmitted to its default queue.
 
 Phase 2: Run jenkins_script --use-existing-test-id <test-id>, which waits for
          the tests, posts results to CDash, and cancels leftover jobs if it
-         times out, exactly as for a normal run.
+         times out, exactly as for a normal run. Archiving of old test data
+         keeps running in the background meanwhile and is waited for (within
+         the time budget) only at the end, as in jenkins_generic_job.
 
 The --timeout budget (default 23:00:00) covers both phases.
 
@@ -54,11 +59,16 @@ logger = logging.getLogger("throttle")
 # All of them take a value.
 _OWN_OPTIONS = ("--throttle-", "--timeout")
 
-# sbatch error text that means "queue is full, try again later"
-_QUEUE_FULL_RE = re.compile(
-    r"QOSMax\w*PerUser\w*|AssocMax\w*Limit|Job violates accounting/QOS policy"
-)
-_MAX_QUEUE_FULL_RETRIES = 10
+# sbatch error text that means "too many jobs right now, try again later".
+# This is temporary, so such a test is retried until a slot frees up and is
+# never marked failed. It must not match permanent per-job violations (e.g.
+# QOSMaxWallDurationPerJobLimit, QOSMaxNodePerJobLimit), which share the generic
+# "Job violates accounting/QOS policy" message and would otherwise retry forever.
+_QUEUE_FULL_RE = re.compile(r"(QOS|Assoc)Max(Submit)?Jobs?\w*Limit")
+
+# sbatch error text for other policy violations in the throttled queue. The
+# test does not fit that queue, so it is resubmitted to its default queue.
+_QOS_POLICY_RE = re.compile(r"Job violates accounting/QOS policy|QOSMax\w*Limit|AssocMax\w*Limit")
 
 # How long we trust our own record of a just-submitted job if squeue hasn't
 # shown it yet
@@ -238,7 +248,9 @@ class _Test(object):
         self.throttled = None  # True: throttled queue, False: default queue
         self.est_seconds = None
         self.primary_job = "case.test"
-        self.queue_full_retries = 0
+        self.queue_full_retries = 0  # informational only, there is no limit
+        self.orig_queue = None  # queue/walltime create_test chose, for fallback
+        self.orig_walltime = None
 
 
 ###############################################################################
@@ -380,32 +392,43 @@ class Throttler(object):
             ts.set_status(RUN_PHASE, TEST_PASS_STATUS)
         logger.info(f"SKIP {test.name}: build-only test, RUN marked PASS")
 
+    @staticmethod
+    def _run_in_case(test, cmd):
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=test.case_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return proc.returncode, proc.stdout
+
     def _submit(self, test):
         """Submit one test. Return 'ok', 'queue_full' or 'failed'."""
         from CIME.case import Case
-        from CIME.test_status import TestStatus, SUBMIT_PHASE, TEST_PEND_STATUS
 
-        def _run(cmd):
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=test.case_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            return proc.returncode, proc.stdout
+        if test.throttled and test.orig_queue is None:
+            # Remember what create_test chose, so we can fall back to it
+            try:
+                with Case(test.case_dir, read_only=True) as case:
+                    test.orig_queue = case.get_value("JOB_QUEUE", subgroup=test.primary_job)
+                    test.orig_walltime = case.get_value("JOB_WALLCLOCK_TIME", subgroup=test.primary_job)
+            except Exception as e:
+                logger.warning(f"WARNING: could not read queue for {test.name}, using default queue: {e}")
+                test.throttled = False
 
         if test.throttled:
-            stat, out = _run(
+            stat, out = self._run_in_case(
+                test,
                 f"./xmlchange --subgroup {test.primary_job} "
-                f"JOB_QUEUE={self._queue},JOB_WALLCLOCK_TIME={self._walltime}"
+                f"JOB_QUEUE={self._queue},JOB_WALLCLOCK_TIME={self._walltime}",
             )
             if stat != 0:
                 logger.warning(f"WARNING: xmlchange failed for {test.name}, using default queue:\n{out}")
                 test.throttled = False
 
-        stat, out = _run("./case.submit --skip-preview-namelist")
+        stat, out = self._run_in_case(test, "./case.submit --skip-preview-namelist")
         if stat == 0:
             jobid = None
             try:
@@ -419,21 +442,47 @@ class Throttler(object):
             logger.info(f"SUBMITTED {test.name} to {queue} queue, job {jobid}")
             return "ok"
 
-        if (
-            test.throttled
-            and _QUEUE_FULL_RE.search(out)
-            and test.queue_full_retries < _MAX_QUEUE_FULL_RETRIES
-        ):
-            # Somebody else filled the queue first. case.submit marked SUBMIT FAIL,
-            # reset it so the test can be submitted again later.
+        if test.throttled and _QUEUE_FULL_RE.search(out):
+            # The queue was fuller than squeue showed. This is temporary, so keep
+            # the test waiting and retry when a slot frees up, however long that
+            # takes (bounded by --timeout). case.submit marked SUBMIT FAIL; reset
+            # it so the test can be submitted again.
             test.queue_full_retries += 1
-            with TestStatus(test_dir=test.case_dir) as ts:
-                ts.set_status(SUBMIT_PHASE, TEST_PEND_STATUS)
-            logger.info(f"Queue full when submitting {test.name}, will retry")
+            self._reset_submit_status(test)
+            logger.info(f"Queue full when submitting {test.name} (refusal {test.queue_full_retries}), will retry")
             return "queue_full"
+
+        if test.throttled and _QOS_POLICY_RE.search(out):
+            # Some other limit of the throttled queue that this test can never
+            # meet. Send it to its default queue instead of failing it.
+            logger.warning(
+                f"WARNING: {self._queue} queue refused {test.name} for a reason other "
+                f"than the job count, resubmitting to its default queue:\n{out}"
+            )
+            self._reset_submit_status(test)
+            return self._submit_default(test)
 
         logger.warning(f"WARNING: case.submit FAILED for {test.name}:\n{out}")
         return "failed"
+
+    def _reset_submit_status(self, test):
+        from CIME.test_status import TestStatus, SUBMIT_PHASE, TEST_PEND_STATUS
+
+        with TestStatus(test_dir=test.case_dir) as ts:
+            ts.set_status(SUBMIT_PHASE, TEST_PEND_STATUS)
+
+    def _submit_default(self, test):
+        """Restore the queue/walltime create_test picked and submit there."""
+        stat, out = self._run_in_case(
+            test,
+            f"./xmlchange --subgroup {test.primary_job} "
+            f"JOB_QUEUE={test.orig_queue},JOB_WALLCLOCK_TIME={test.orig_walltime}",
+        )
+        if stat != 0:
+            logger.warning(f"WARNING: could not restore default queue for {test.name}:\n{out}")
+            return "failed"
+        test.throttled = False
+        return self._submit(test)
 
     # ---------------------------------------------------------------- update
     def _scan(self, create_test_done):
@@ -763,12 +812,14 @@ def main(argv):
         return CIME.utils.TESTS_FAILED_ERR_CODE
 
     #
-    # Phase 2: wait for results, report to CDash (and clean up on timeout)
+    # Phase 2: wait for results, report to CDash (and clean up on timeout).
     #
-    if not timed_out:
-        tl = time_left()
-        archiver.join(timeout=None if tl is None else max(tl, 0))
-
+    # Do not wait for the archiver first: on a busy scratch area it can take
+    # many hours, which would delay waiting/reporting by that much. It only
+    # touches cases from *older* test-ids, so it is safe to let it keep running
+    # while jenkins_script waits on this test-id (jenkins_script does not start
+    # its own archiver in --use-existing-test-id mode).
+    #
     tl = time_left()
     phase2_timeout = "0" if tl is None else str(max(tl, 1))
     cmd = [jenkins_script] + forwarded + [
@@ -777,7 +828,25 @@ def main(argv):
     ]
     logger.info("Build/submit phase done. Waiting and CDash reporting continue in jenkins_script's JENKINS_<date> log")
     logger.info("Running: " + " ".join(cmd))
-    return subprocess.call(cmd)
+    rc = subprocess.call(cmd)
+
+    # Like jenkins_generic_job, give the archiver whatever budget is left at the
+    # end. If it does not finish, the daemon thread is dropped at exit; old data
+    # it did not get to is handled by the next run.
+    if archiver.is_alive() and not timed_out and not _SIGNAL_RECEIVED:
+        tl = time_left()
+        if tl is None or tl > 0:
+            logger.info("TEST ARCHIVER: Waiting for archiver thread")
+            archiver.join(timeout=tl)
+        if archiver.is_alive():
+            logger.warning(
+                "TEST ARCHIVER: gave up waiting for the archiver; old test data "
+                "may be left partially archived and will be retried next run"
+            )
+        else:
+            logger.info("TEST ARCHIVER: archiver finished")
+
+    return rc
 
 
 if __name__ == "__main__":
