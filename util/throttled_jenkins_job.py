@@ -620,7 +620,11 @@ class Throttler(object):
                 result = self._submit(test)
                 if result == "ok":
                     test.state = "submitted"
-                    free -= 1
+                    # Only a job that actually went to the throttled queue uses
+                    # a slot; a policy-refused test falls back to its default
+                    # queue and is no longer throttled.
+                    if test.throttled:
+                        free -= 1
                 elif result == "queue_full":
                     break
                 else:
