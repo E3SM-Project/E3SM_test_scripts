@@ -463,6 +463,9 @@ class Throttler(object):
             return self._submit_default(test)
 
         logger.warning(f"WARNING: case.submit FAILED for {test.name}:\n{out}")
+        # case.submit normally records SUBMIT FAIL itself, but not if it died
+        # before getting that far; make sure the test is not left pending.
+        self._mark_submit_failed(test, "case.submit failed")
         return "failed"
 
     def _reset_submit_status(self, test):
@@ -480,9 +483,28 @@ class Throttler(object):
         )
         if stat != 0:
             logger.warning(f"WARNING: could not restore default queue for {test.name}:\n{out}")
+            # SUBMIT was just reset to PEND; mark it failed so phase 2 does not
+            # wait for a job that will never be submitted.
+            self._mark_submit_failed(test, "could not restore default queue")
             return "failed"
         test.throttled = False
         return self._submit(test)
+
+    def _mark_submit_failed(self, test, reason):
+        """
+        Ensure a test we give up on is recorded as SUBMIT FAIL. Every 'failed'
+        result ends the test's life in this script (_feed marks it done), so a
+        leftover SUBMIT PEND would make wait_for_tests wait for it until the
+        timeout, or forever with --timeout 0.
+        """
+        from CIME.test_status import TestStatus, SUBMIT_PHASE, TEST_FAIL_STATUS
+
+        try:
+            with TestStatus(test_dir=test.case_dir) as ts:
+                if ts.get_status(SUBMIT_PHASE) != TEST_FAIL_STATUS:
+                    ts.set_status(SUBMIT_PHASE, TEST_FAIL_STATUS, reason)
+        except Exception as e:  # never let bookkeeping kill the run
+            logger.warning(f"WARNING: could not mark SUBMIT FAIL for {test.name}: {e}")
 
     # ---------------------------------------------------------------- update
     def _scan(self, create_test_done):
