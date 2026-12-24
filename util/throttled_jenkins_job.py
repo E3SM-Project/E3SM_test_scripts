@@ -57,6 +57,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 logger = logging.getLogger("throttle")
 
@@ -296,6 +297,7 @@ class Throttler(object):
         self._last_summary = None
         self._create_test_done = False
         self._max_resubmit_tests = args.throttle_max_resubmit_tests
+        self._step_errors = {}  # part of step() -> last error message
 
     # ------------------------------------------------------------------ queue
     def _resolve_limits(self, case):
@@ -619,8 +621,15 @@ class Throttler(object):
         for test in [t for t in ready if not t.throttled]:
             test.state = "submitted" if self._submit(test) == "ok" else "done"
 
+        ready_throttled = [t for t in ready if t.throttled and t.state == "ready"]
+        if not ready_throttled:
+            # Nothing to feed. Return before touching self._walltime: it is only
+            # resolved when the first test finishes building, so it is None until
+            # then (e.g. while every build is still queued).
+            return
+
         # Throttled tests, longest first (unknown runtime counts as the max)
-        longest = self._convert_to_seconds(self._walltime)
+        longest = self._convert_to_seconds(self._walltime) if self._walltime else 0
 
         def by_runtime(tests):
             return sorted(
@@ -629,7 +638,6 @@ class Throttler(object):
                 reverse=True,
             )
 
-        ready_throttled = [t for t in ready if t.throttled and t.state == "ready"]
         waiting = by_runtime([t for t in ready_throttled if not t.resubmits])
 
         # Self-resubmitting tests (e.g. PET) go last. Each one submits its
@@ -784,10 +792,29 @@ class Throttler(object):
         return any(t.resubmits and self._resub_active(t) for t in self._tests.values())
 
     def step(self, create_test_done):
+        """
+        One poll. The parts are independent so a failure in one (e.g. a bug in
+        _feed) cannot also hide progress: tests are still scanned and the STATUS
+        line still written. The first failure of each part is logged with its
+        traceback, later identical ones as a one-line warning.
+        """
         self._create_test_done = create_test_done
-        self._scan(create_test_done)
-        self._feed()
-        self._log_summary(create_test_done)
+        for name, part in (
+            ("scan", lambda: self._scan(create_test_done)),
+            ("feed", self._feed),
+            ("summary", lambda: self._log_summary(create_test_done)),
+        ):
+            try:
+                part()
+            except Exception as e:  # keep going; a transient FS hiccup must not kill the run
+                msg = f"{type(e).__name__}: {e}"
+                if self._step_errors.get(name) != msg:
+                    self._step_errors[name] = msg
+                    logger.warning(f"WARNING: throttler {name} failed: {msg}\n{traceback.format_exc()}")
+                else:
+                    logger.warning(f"WARNING: throttler {name} failed again: {msg}")
+            else:
+                self._step_errors.pop(name, None)
 
 
 ###############################################################################
