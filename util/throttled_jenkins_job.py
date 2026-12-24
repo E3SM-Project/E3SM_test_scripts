@@ -14,14 +14,24 @@ Phase 1: Run create_test with --no-run. Cases are created and built exactly as
            * to the throttled queue (default: debug) as soon as a slot is free,
              if it fits that queue's node and walltime limits, or
            * immediately to its normal queue (default: regular) if it does not
-             fit: too many nodes, a past runtime too close to the queue's max
-             walltime, or the test resubmits itself (its follow-on jobs would
-             not be throttled).
+             fit: too many nodes, or a past runtime too close to the queue's
+             max walltime.
          Ready tests are fed to the throttled queue longest-first.
+         Self-resubmitting tests (RESUBMIT>0, e.g. PET) submit their own
+         follow-on jobs, which this script cannot hold back. They are fed to
+         the throttled queue only after every other throttled test has been
+         submitted, at most --throttle-max-resubmit-tests (default 2) at a
+         time, and each holds a slot for every follow-on job until its last job
+         finishes, so the queue's job limit is never exceeded. If sbatch
+         refuses a job because the queue is full, the test is retried when a
+         slot frees up (never failed). If the throttled queue refuses it for any
+         other policy reason, it is resubmitted to its default queue.
 
 Phase 2: Run jenkins_script --use-existing-test-id <test-id>, which waits for
          the tests, posts results to CDash, and cancels leftover jobs if it
-         times out, exactly as for a normal run.
+         times out, exactly as for a normal run. Archiving of old test data
+         keeps running in the background meanwhile and is waited for (within
+         the time budget) only at the end, as in jenkins_generic_job.
 
 The --timeout budget (default 23:00:00) covers both phases.
 
@@ -54,11 +64,16 @@ logger = logging.getLogger("throttle")
 # All of them take a value.
 _OWN_OPTIONS = ("--throttle-", "--timeout")
 
-# sbatch error text that means "queue is full, try again later"
-_QUEUE_FULL_RE = re.compile(
-    r"QOSMax\w*PerUser\w*|AssocMax\w*Limit|Job violates accounting/QOS policy"
-)
-_MAX_QUEUE_FULL_RETRIES = 10
+# sbatch error text that means "too many jobs right now, try again later".
+# This is temporary, so such a test is retried until a slot frees up and is
+# never marked failed. It must not match permanent per-job violations (e.g.
+# QOSMaxWallDurationPerJobLimit, QOSMaxNodePerJobLimit), which share the generic
+# "Job violates accounting/QOS policy" message and would otherwise retry forever.
+_QUEUE_FULL_RE = re.compile(r"(QOS|Assoc)Max(Submit)?Jobs?\w*Limit")
+
+# sbatch error text for other policy violations in the throttled queue. The
+# test does not fit that queue, so it is resubmitted to its default queue.
+_QOS_POLICY_RE = re.compile(r"Job violates accounting/QOS policy|QOSMax\w*Limit|AssocMax\w*Limit")
 
 # How long we trust our own record of a just-submitted job if squeue hasn't
 # shown it yet
@@ -161,6 +176,16 @@ def parse_command_line(argv, default_baseline):
         help="Where to send tests with no recorded runtime. Default: %(default)s",
     )
     thr.add_argument(
+        "--throttle-max-resubmit-tests",
+        type=int,
+        default=2,
+        help="Self-resubmitting tests (RESUBMIT>0, e.g. PET) submit their own "
+        "follow-on jobs, so they are fed to the throttled queue only after all "
+        "other throttled tests, at most this many at a time, with slots held "
+        "for their follow-on jobs. 0 sends them to their default queue instead. "
+        "Default: %(default)s",
+    )
+    thr.add_argument(
         "--throttle-poll",
         type=int,
         default=30,
@@ -224,6 +249,8 @@ def parse_command_line(argv, default_baseline):
         )
     if args.throttle_max_jobs < 1:
         parser.error("--throttle-max-jobs must be >= 1")
+    if args.throttle_max_resubmit_tests < 0:
+        parser.error("--throttle-max-resubmit-tests must be >= 0")
 
     return args, _strip_own_options(argv)
 
@@ -238,7 +265,11 @@ class _Test(object):
         self.throttled = None  # True: throttled queue, False: default queue
         self.est_seconds = None
         self.primary_job = "case.test"
-        self.queue_full_retries = 0
+        self.queue_full_retries = 0  # informational only, there is no limit
+        self.resubmits = 0  # RESUBMIT of the case: follow-on jobs it submits itself
+        self.resub_finished = False  # resubmitting test: all its jobs are done
+        self.orig_queue = None  # queue/walltime create_test chose, for fallback
+        self.orig_walltime = None
 
 
 ###############################################################################
@@ -263,6 +294,8 @@ class Throttler(object):
         self._tests = {}  # case_dir -> _Test
         self._recent_submits = {}  # jobid -> time submitted (throttled queue only)
         self._last_summary = None
+        self._create_test_done = False
+        self._max_resubmit_tests = args.throttle_max_resubmit_tests
 
     # ------------------------------------------------------------------ queue
     def _resolve_limits(self, case):
@@ -350,11 +383,15 @@ class Throttler(object):
         past = get_recommended_test_time_based_on_past(baseline_root, test_name, raw=True)
         test.est_seconds = None if past is None else self._convert_to_seconds(past)
 
+        test.resubmits = resubmit
+
         reason = None
         if not self._queue_known:
             reason = f"queue '{self._queue}' not usable"
-        elif resubmit > 0:
+        elif resubmit > 0 and self._max_resubmit_tests == 0:
             reason = f"RESUBMIT={resubmit}, follow-on jobs would not be throttled"
+        elif resubmit > 0 and resubmit + 1 > self._max_jobs:
+            reason = f"RESUBMIT={resubmit} needs {resubmit + 1} slots > {self._max_jobs}"
         elif self._max_nodes is not None and num_nodes > self._max_nodes:
             reason = f"needs {num_nodes} nodes > {self._max_nodes}"
         elif test.est_seconds is None and not self._unknown_to_throttle:
@@ -366,7 +403,12 @@ class Throttler(object):
 
         test.throttled = reason is None
         est = "unknown" if test.est_seconds is None else f"{test.est_seconds}s"
-        if test.throttled:
+        if test.throttled and resubmit > 0:
+            logger.info(
+                f"READY {test.name}: {self._queue} queue after all other {self._queue} "
+                f"tests (RESUBMIT={resubmit}, nodes={num_nodes}, last runtime={est})"
+            )
+        elif test.throttled:
             logger.info(f"READY {test.name}: {self._queue} queue (nodes={num_nodes}, last runtime={est})")
         else:
             logger.info(f"READY {test.name}: default queue ({reason})")
@@ -380,32 +422,43 @@ class Throttler(object):
             ts.set_status(RUN_PHASE, TEST_PASS_STATUS)
         logger.info(f"SKIP {test.name}: build-only test, RUN marked PASS")
 
+    @staticmethod
+    def _run_in_case(test, cmd):
+        proc = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=test.case_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        return proc.returncode, proc.stdout
+
     def _submit(self, test):
         """Submit one test. Return 'ok', 'queue_full' or 'failed'."""
         from CIME.case import Case
-        from CIME.test_status import TestStatus, SUBMIT_PHASE, TEST_PEND_STATUS
 
-        def _run(cmd):
-            proc = subprocess.run(
-                cmd,
-                shell=True,
-                cwd=test.case_dir,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-            )
-            return proc.returncode, proc.stdout
+        if test.throttled and test.orig_queue is None:
+            # Remember what create_test chose, so we can fall back to it
+            try:
+                with Case(test.case_dir, read_only=True) as case:
+                    test.orig_queue = case.get_value("JOB_QUEUE", subgroup=test.primary_job)
+                    test.orig_walltime = case.get_value("JOB_WALLCLOCK_TIME", subgroup=test.primary_job)
+            except Exception as e:
+                logger.warning(f"WARNING: could not read queue for {test.name}, using default queue: {e}")
+                test.throttled = False
 
         if test.throttled:
-            stat, out = _run(
+            stat, out = self._run_in_case(
+                test,
                 f"./xmlchange --subgroup {test.primary_job} "
-                f"JOB_QUEUE={self._queue},JOB_WALLCLOCK_TIME={self._walltime}"
+                f"JOB_QUEUE={self._queue},JOB_WALLCLOCK_TIME={self._walltime}",
             )
             if stat != 0:
                 logger.warning(f"WARNING: xmlchange failed for {test.name}, using default queue:\n{out}")
                 test.throttled = False
 
-        stat, out = _run("./case.submit --skip-preview-namelist")
+        stat, out = self._run_in_case(test, "./case.submit --skip-preview-namelist")
         if stat == 0:
             jobid = None
             try:
@@ -419,21 +472,69 @@ class Throttler(object):
             logger.info(f"SUBMITTED {test.name} to {queue} queue, job {jobid}")
             return "ok"
 
-        if (
-            test.throttled
-            and _QUEUE_FULL_RE.search(out)
-            and test.queue_full_retries < _MAX_QUEUE_FULL_RETRIES
-        ):
-            # Somebody else filled the queue first. case.submit marked SUBMIT FAIL,
-            # reset it so the test can be submitted again later.
+        if test.throttled and _QUEUE_FULL_RE.search(out):
+            # The queue was fuller than squeue showed. This is temporary, so keep
+            # the test waiting and retry when a slot frees up, however long that
+            # takes (bounded by --timeout). case.submit marked SUBMIT FAIL; reset
+            # it so the test can be submitted again.
             test.queue_full_retries += 1
-            with TestStatus(test_dir=test.case_dir) as ts:
-                ts.set_status(SUBMIT_PHASE, TEST_PEND_STATUS)
-            logger.info(f"Queue full when submitting {test.name}, will retry")
+            self._reset_submit_status(test)
+            logger.info(f"Queue full when submitting {test.name} (refusal {test.queue_full_retries}), will retry")
             return "queue_full"
 
+        if test.throttled and _QOS_POLICY_RE.search(out):
+            # Some other limit of the throttled queue that this test can never
+            # meet. Send it to its default queue instead of failing it.
+            logger.warning(
+                f"WARNING: {self._queue} queue refused {test.name} for a reason other "
+                f"than the job count, resubmitting to its default queue:\n{out}"
+            )
+            self._reset_submit_status(test)
+            return self._submit_default(test)
+
         logger.warning(f"WARNING: case.submit FAILED for {test.name}:\n{out}")
+        # case.submit normally records SUBMIT FAIL itself, but not if it died
+        # before getting that far; make sure the test is not left pending.
+        self._mark_submit_failed(test, "case.submit failed")
         return "failed"
+
+    def _reset_submit_status(self, test):
+        from CIME.test_status import TestStatus, SUBMIT_PHASE, TEST_PEND_STATUS
+
+        with TestStatus(test_dir=test.case_dir) as ts:
+            ts.set_status(SUBMIT_PHASE, TEST_PEND_STATUS)
+
+    def _submit_default(self, test):
+        """Restore the queue/walltime create_test picked and submit there."""
+        stat, out = self._run_in_case(
+            test,
+            f"./xmlchange --subgroup {test.primary_job} "
+            f"JOB_QUEUE={test.orig_queue},JOB_WALLCLOCK_TIME={test.orig_walltime}",
+        )
+        if stat != 0:
+            logger.warning(f"WARNING: could not restore default queue for {test.name}:\n{out}")
+            # SUBMIT was just reset to PEND; mark it failed so phase 2 does not
+            # wait for a job that will never be submitted.
+            self._mark_submit_failed(test, "could not restore default queue")
+            return "failed"
+        test.throttled = False
+        return self._submit(test)
+
+    def _mark_submit_failed(self, test, reason):
+        """
+        Ensure a test we give up on is recorded as SUBMIT FAIL. Every 'failed'
+        result ends the test's life in this script (_feed marks it done), so a
+        leftover SUBMIT PEND would make wait_for_tests wait for it until the
+        timeout, or forever with --timeout 0.
+        """
+        from CIME.test_status import TestStatus, SUBMIT_PHASE, TEST_FAIL_STATUS
+
+        try:
+            with TestStatus(test_dir=test.case_dir) as ts:
+                if ts.get_status(SUBMIT_PHASE) != TEST_FAIL_STATUS:
+                    ts.set_status(SUBMIT_PHASE, TEST_FAIL_STATUS, reason)
+        except Exception as e:  # never let bookkeeping kill the run
+            logger.warning(f"WARNING: could not mark SUBMIT FAIL for {test.name}: {e}")
 
     # ---------------------------------------------------------------- update
     def _scan(self, create_test_done):
@@ -519,15 +620,33 @@ class Throttler(object):
             test.state = "submitted" if self._submit(test) == "ok" else "done"
 
         # Throttled tests, longest first (unknown runtime counts as the max)
-        waiting = [t for t in ready if t.throttled and t.state == "ready"]
-        if not waiting:
-            return
-
         longest = self._convert_to_seconds(self._walltime)
-        waiting.sort(
-            key=lambda t: longest if t.est_seconds is None else t.est_seconds,
-            reverse=True,
+
+        def by_runtime(tests):
+            return sorted(
+                tests,
+                key=lambda t: longest if t.est_seconds is None else t.est_seconds,
+                reverse=True,
+            )
+
+        ready_throttled = [t for t in ready if t.throttled and t.state == "ready"]
+        waiting = by_runtime([t for t in ready_throttled if not t.resubmits])
+
+        # Self-resubmitting tests (e.g. PET) go last. Each one submits its
+        # follow-on job(s) itself, outside this script's control, so they only
+        # start once every other throttled test has been submitted (and no more
+        # can turn up), and at most --throttle-max-resubmit-tests are active at
+        # once. Each active one also holds back slots for its follow-on jobs.
+        resub_waiting = by_runtime([t for t in ready_throttled if t.resubmits])
+        others_pending = any(
+            t.state == "building" or (t.state == "ready" and t.throttled and not t.resubmits)
+            for t in self._tests.values()
         )
+        if not self._create_test_done or others_pending:
+            resub_waiting = []
+
+        if not waiting and not resub_waiting:
+            return
 
         lock_fd = None
         try:
@@ -541,7 +660,13 @@ class Throttler(object):
             jobs = self._jobs_in_queue()
             if jobs is None:
                 return
-            free = self._max_jobs - len(jobs)
+
+            # Slots that active resubmitting tests may still need for follow-on
+            # jobs they have not submitted yet (their current job is already in
+            # the squeue count).
+            active_resub = [t for t in self._tests.values() if t.resubmits and self._resub_active(t)]
+            reserved = sum(self._resub_jobs_left(t) for t in active_resub)
+            free = self._max_jobs - len(jobs) - reserved
 
             for test in waiting:
                 if free <= 0 or _SIGNAL_RECEIVED:
@@ -549,15 +674,76 @@ class Throttler(object):
                 result = self._submit(test)
                 if result == "ok":
                     test.state = "submitted"
-                    free -= 1
+                    # Only a job that actually went to the throttled queue uses
+                    # a slot; a policy-refused test falls back to its default
+                    # queue and is no longer throttled.
+                    if test.throttled:
+                        free -= 1
                 elif result == "queue_full":
+                    return
+                else:
+                    test.state = "done"
+
+            for test in resub_waiting:
+                need = test.resubmits + 1  # its own job plus each follow-on
+                if (
+                    len(active_resub) >= self._max_resubmit_tests
+                    or free < need
+                    or _SIGNAL_RECEIVED
+                ):
                     break
+                result = self._submit(test)
+                if result == "ok":
+                    test.state = "submitted"
+                    if test.throttled:
+                        free -= need
+                        active_resub.append(test)
+                elif result == "queue_full":
+                    return
                 else:
                     test.state = "done"
         finally:
             if lock_fd is not None:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 lock_fd.close()
+
+    def _resub_state(self, test):
+        """
+        For a submitted, throttled, self-resubmitting test return
+        (finished, resubmits_left): finished is True once its last job is done
+        (RUN is PASS/FAIL with RESUBMIT back at 0), resubmits_left is how many
+        follow-on submissions it has not made yet. Errors count as finished so
+        a broken case can never hold slots forever.
+        """
+        from CIME.case import Case
+        from CIME.test_status import TestStatus, RUN_PHASE, TEST_PEND_STATUS
+
+        try:
+            with Case(test.case_dir, read_only=True) as case:
+                left = case.get_value("RESUBMIT") or 0
+            run = TestStatus(test_dir=test.case_dir).get_status(RUN_PHASE)
+        except Exception as e:
+            logger.warning(f"WARNING: cannot read state of {test.name} ({e}), releasing its slots")
+            return True, 0
+
+        # RUN stays PEND between submissions; it only ends PASS/FAIL after the
+        # final one, or FAIL early if a submission fails (then no more follow).
+        finished = run not in (None, TEST_PEND_STATUS) and (left == 0 or run != "PASS")
+        return finished, (0 if finished else left)
+
+    def _resub_active(self, test):
+        if test.state != "submitted" or not test.throttled:
+            return False
+        if test.resub_finished:
+            return False
+        finished, _ = self._resub_state(test)
+        if finished:
+            test.resub_finished = True
+            logger.info(f"DONE {test.name}: all of its {self._queue} submissions finished")
+        return not finished
+
+    def _resub_jobs_left(self, test):
+        return self._resub_state(test)[1]
 
     def _log_summary(self, create_test_done):
         counts = {}
@@ -566,10 +752,13 @@ class Throttler(object):
             if t.state in ("ready", "submitted"):
                 key += "_" + ("throttled" if t.throttled else "default")
             counts[key] = counts.get(key, 0) + 1
+        resub_waiting = sum(1 for t in self._tests.values() if t.resubmits and t.throttled and t.state == "ready")
+        resub_active = sum(1 for t in self._tests.values() if t.resubmits and t.state == "submitted" and t.throttled and not t.resub_finished)
         summary = (
             f"create_test {'finished' if create_test_done else 'running'}; "
             f"tests found={len(self._tests)} building={counts.get('building', 0)} "
             f"waiting_for_{self._queue}={counts.get('ready_throttled', 0)} "
+            f"(resubmitting: {resub_waiting} waiting, {resub_active} active) "
             f"submitted_{self._queue}={counts.get('submitted_throttled', 0)} "
             f"submitted_default={counts.get('submitted_default', 0)} "
             f"not_submitted={counts.get('done', 0)}"
@@ -579,9 +768,23 @@ class Throttler(object):
             self._last_summary = summary
 
     def all_settled(self):
+        """
+        True once every test is submitted or given up on. All submissions are
+        then made except follow-on jobs of resubmitting tests, which they make
+        themselves; phase 2 waits for those.
+        """
         return all(t.state in ("submitted", "done") for t in self._tests.values())
 
+    def resubmits_active(self):
+        """
+        True while a throttled self-resubmitting test still has jobs to run.
+        Phase 1 stays alive until they finish so their progress is logged and
+        a later submission can still be counted against the queue limit.
+        """
+        return any(t.resubmits and self._resub_active(t) for t in self._tests.values())
+
     def step(self, create_test_done):
+        self._create_test_done = create_test_done
         self._scan(create_test_done)
         self._feed()
         self._log_summary(create_test_done)
@@ -747,7 +950,7 @@ def main(argv):
             logger.warning("TIMEOUT: time budget exhausted while building/submitting")
             timed_out = True
             break
-        if create_test_done and throttler.all_settled():
+        if create_test_done and throttler.all_settled() and not throttler.resubmits_active():
             break
         time.sleep(args.throttle_poll)
 
@@ -763,12 +966,14 @@ def main(argv):
         return CIME.utils.TESTS_FAILED_ERR_CODE
 
     #
-    # Phase 2: wait for results, report to CDash (and clean up on timeout)
+    # Phase 2: wait for results, report to CDash (and clean up on timeout).
     #
-    if not timed_out:
-        tl = time_left()
-        archiver.join(timeout=None if tl is None else max(tl, 0))
-
+    # Do not wait for the archiver first: on a busy scratch area it can take
+    # many hours, which would delay waiting/reporting by that much. It only
+    # touches cases from *older* test-ids, so it is safe to let it keep running
+    # while jenkins_script waits on this test-id (jenkins_script does not start
+    # its own archiver in --use-existing-test-id mode).
+    #
     tl = time_left()
     phase2_timeout = "0" if tl is None else str(max(tl, 1))
     cmd = [jenkins_script] + forwarded + [
@@ -777,7 +982,25 @@ def main(argv):
     ]
     logger.info("Build/submit phase done. Waiting and CDash reporting continue in jenkins_script's JENKINS_<date> log")
     logger.info("Running: " + " ".join(cmd))
-    return subprocess.call(cmd)
+    rc = subprocess.call(cmd)
+
+    # Like jenkins_generic_job, give the archiver whatever budget is left at the
+    # end. If it does not finish, the daemon thread is dropped at exit; old data
+    # it did not get to is handled by the next run.
+    if archiver.is_alive() and not timed_out and not _SIGNAL_RECEIVED:
+        tl = time_left()
+        if tl is None or tl > 0:
+            logger.info("TEST ARCHIVER: Waiting for archiver thread")
+            archiver.join(timeout=tl)
+        if archiver.is_alive():
+            logger.warning(
+                "TEST ARCHIVER: gave up waiting for the archiver; old test data "
+                "may be left partially archived and will be retried next run"
+            )
+        else:
+            logger.info("TEST ARCHIVER: archiver finished")
+
+    return rc
 
 
 if __name__ == "__main__":
