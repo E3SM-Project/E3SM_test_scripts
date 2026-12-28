@@ -1,17 +1,50 @@
 #!/usr/bin/env python3
 """
-Drop-in replacement for E3SM's jenkins_script that lets test jobs use a small
+Drop-in replacement for E3SM's jenkins_script that builds the tests in a small
 per-user queue (e.g. the Perlmutter "debug" QOS, 5 submitted / 2 running jobs
-per user) in addition to their normal queue (e.g. "regular").
+per user) and lets test jobs use that queue in addition to their normal queue
+(e.g. "regular").
 
 It accepts the same arguments as jenkins_script, plus a few --mover-* options.
 
-How it works
-------------
-jenkins_script runs exactly as usual: create_test creates, builds and submits
-every test to its normal queue, waits for the results and posts them to CDash.
+How it works (default, --mover-build debug)
+-------------------------------------------
+1. Setup: create_test --no-build creates and sets up all cases on the login
+   node (a few minutes, little memory).
 
-Alongside it, a mover loop checks the queue every --mover-poll seconds. Pending
+2. Build: the cases are built by a succession of 1-node jobs in the small
+   queue. Each runs
+
+       timeout -s INT <walltime - margin> create_test --use-existing --no-run -j N <tests>
+
+   for a share of the tests that are not built yet. Up to --mover-build-jobs
+   such jobs run at a time; whenever one ends, the tests it did not finish
+   go into the next one. An interrupted build resumes where it stopped
+   (./case.build is incremental). A test whose build fails in a job that was
+   not interrupted is a real failure and is not retried.
+
+   Tests are submitted to their normal queue (create_test --use-existing on
+   the login node) as soon as the build job that built them ends.
+
+   The build falls back to create_test --use-existing on the remaining tests
+   (with --batch-build if given, i.e. the old way) if a build job waits more
+   than --mover-build-max-pending seconds to start, if build jobs keep
+   failing, or for tests still not built after --mover-build-max-attempts
+   build jobs.
+
+3. Wait: jenkins_script --use-existing-test-id <test-id> waits for the tests,
+   posts the results to CDash and cancels leftover jobs on timeout, as usual.
+
+The --timeout budget (default 23:00:00) covers all of this. Old test data of
+the suite is archived/deleted in the background, as in jenkins_generic_job.
+
+With --mover-build jenkins, jenkins_script runs exactly as usual instead
+(create_test creates, builds and submits everything itself), and only the
+mover below is added.
+
+The mover
+---------
+Alongside, a mover loop checks the queue every --mover-poll seconds. Pending
 test jobs of this run (job name test.<case>.<test-id>) that sit in the normal
 queue and would fit the small queue are moved there with
 
@@ -28,16 +61,20 @@ Jobs waiting on a dependency or held are not moved. Self-resubmitting tests
 normal queue again, and are moved like any other job if a slot is free.
 
 Several concurrent runs of this script by the same user share the queue's
-slots fairly: candidates from all of them are kept in a state file next to
+slots: candidates from all of them are kept in a state file next to
 --mover-lockfile, and free slots always go to the job that was submitted
-first, whichever run it belongs to.
+first, whichever run it belongs to. Builds come first: while any run still
+builds in the small queue, no test jobs are moved into it, so build jobs get
+the slots as soon as they free up.
 
 Slurm refuses the update atomically when the queue is full (nothing about the
 job changes), so a refused move is simply retried later.
 
-Progress (CANDIDATE/STAY/MOVED/STATUS lines) is printed to stdout and written
-to JENKINS_MOVER_<date> in --mover-log-dir (default: the current directory,
-next to jenkins_script's JENKINS_<date> log).
+Progress (BUILD/CANDIDATE/STAY/MOVED/STATUS lines) is printed to stdout and
+written to JENKINS_MOVER_<date> in --mover-log-dir (default: the current
+directory, next to jenkins_script's JENKINS_<date> log). Build job scripts,
+their output and the create_test logs of the submit/fallback steps are in
+<test-root>/debug_build.<machine>_<compiler>.<test-id>/.
 
 Example
 -------
@@ -47,15 +84,19 @@ Example
 
 import argparse
 import calendar
+import collections
 import fcntl
+import glob
 import json
 import logging
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -74,6 +115,23 @@ _POLICY_RE = re.compile(r"violates accounting/QOS policy|QOSMax\w*Limit|AssocMax
 
 # Give up on a candidate after this many unexplained scontrol failures
 _MAX_MOVE_ERRORS = 3
+
+# Fall back to the old way of building after this many unexplained sbatch
+# failures or build jobs that ended in an unexpected way
+_MAX_BUILD_ERRORS = 3
+_MAX_BROKEN_BUILD_JOBS = 2
+
+# #SBATCH options of a case's .case.test that are not copied into build job
+# scripts (the build job sets its own, or they describe the test's MPI layout)
+_DROP_DIRECTIVES = frozenset(
+    "-J --job-name -N --nodes -o --output -e --error -t --time -q --qos "
+    "-p --partition -n --ntasks --ntasks-per-node --ntasks-per-core "
+    "--ntasks-per-socket -c --cpus-per-task -A --account --mem --mem-per-cpu "
+    "-d --dependency --array".split()
+)
+
+# Exit codes of `timeout` when it had to stop the command (INT, then KILL)
+_TIMEOUT_EXIT_CODES = (124, 137)
 
 _SIGNAL_RECEIVED = False
 
@@ -204,14 +262,84 @@ def parse_command_line(argv, default_baseline):
         "JENKINS_<date> log",
     )
 
-    # Arguments needed to know the test-id that jenkins_generic_job will use.
-    # Everything is forwarded to jenkins_script.
-    jgj = parser.add_argument_group("jenkins_script options used to find the test-id")
+    bld = parser.add_argument_group("build options (not forwarded to jenkins_script)")
+    bld.add_argument(
+        "--mover-build",
+        choices=["debug", "jenkins"],
+        default="debug",
+        help="debug: build in successive jobs in --mover-queue, then submit; "
+        "jenkins: let jenkins_script build and submit as usual. Default: %(default)s",
+    )
+    bld.add_argument(
+        "--mover-build-jobs",
+        type=int,
+        default=2,
+        help="Max build jobs of this run in --mover-queue at a time. Default: %(default)s",
+    )
+    bld.add_argument(
+        "--mover-build-parallel",
+        type=int,
+        default=32,
+        help="create_test -j inside a build job. Default: %(default)s",
+    )
+    bld.add_argument(
+        "--mover-build-margin",
+        type=int,
+        default=180,
+        help="Seconds before the build job's time limit at which create_test is "
+        "interrupted. Default: %(default)s",
+    )
+    bld.add_argument(
+        "--mover-build-max-attempts",
+        type=int,
+        default=3,
+        help="Build jobs a test may be part of before it falls back to the old "
+        "way of building. Default: %(default)s",
+    )
+    bld.add_argument(
+        "--mover-build-max-pending",
+        type=int,
+        default=3600,
+        help="If a build job waits longer than this many seconds to start, it is "
+        "cancelled and the remaining tests are built the old way. Default: %(default)s",
+    )
+    bld.add_argument(
+        "--mover-build-setup",
+        default=None,
+        help="Shell file sourced by build jobs to set up the environment. "
+        "Default: util/<machine>_setup.sh of this repo, if it exists",
+    )
+    bld.add_argument(
+        "--mover-build-sbatch-args",
+        default="",
+        help="Extra sbatch arguments for build jobs, as one string (use "
+        "--mover-build-sbatch-args='--opt ...'). The #SBATCH "
+        "lines of a case's .case.test (e.g. --constraint) and --account=<PROJECT> "
+        "are used anyway.",
+    )
+
+    # Arguments needed to know the test-id and to reproduce jenkins_generic_job's
+    # create_test call. Everything is forwarded to jenkins_script (except
+    # --timeout in debug build mode, which covers all phases).
+    jgj = parser.add_argument_group("jenkins_script options used for create_test")
+    jgj.add_argument("-g", "--generate-baselines", action="store_true")
+    jgj.add_argument("--baseline-compare", action="store_true")
+    jgj.add_argument("--batch-build", action="store_true")
     jgj.add_argument("-b", "--baseline-name", default=default_baseline)
+    jgj.add_argument("-B", "--baseline-root")
+    jgj.add_argument("-O", "--override-baseline-name")
     jgj.add_argument("-t", "--test-suite")
+    jgj.add_argument("-r", "--scratch-root")
+    jgj.add_argument("-j", "--parallel-jobs", type=int)
+    jgj.add_argument("--walltime")
     jgj.add_argument("-m", "--machine")
     jgj.add_argument("--compiler")
+    jgj.add_argument("-q", "--queue")
+    jgj.add_argument("--save-timing", action="store_true")
+    jgj.add_argument("--pes-file")
     jgj.add_argument("--jenkins-id")
+    jgj.add_argument("--driver")
+    jgj.add_argument("--timeout", default="23:00:00")
     jgj.add_argument("--no-batch", action="store_true", help=argparse.SUPPRESS)
     jgj.add_argument("--use-existing-test-id", help=argparse.SUPPRESS)
 
@@ -221,7 +349,7 @@ def parse_command_line(argv, default_baseline):
         parser.error("--no-batch makes no sense with the mover")
     if args.use_existing_test_id:
         parser.error("--use-existing-test-id: call jenkins_script directly instead")
-    if args.baseline_name is None and args.jenkins_id is None:
+    if args.baseline_name is None and (args.jenkins_id is None or args.mover_build == "debug"):
         parser.error(
             "Failed to probe baseline name from git branch, please provide -b. "
             "It is needed to form the test-id."
@@ -230,8 +358,36 @@ def parse_command_line(argv, default_baseline):
         parser.error("--mover-max-jobs must be >= 1")
     if args.mover_runtime_history < 1:
         parser.error("--mover-runtime-history must be >= 1")
+    if args.mover_build_jobs < 1:
+        parser.error("--mover-build-jobs must be >= 1")
+    if args.mover_build_max_attempts < 1:
+        parser.error("--mover-build-max-attempts must be >= 1")
 
-    return args, _strip_own_options(argv)
+    forwarded = _strip_own_options(argv)
+    if args.mover_build == "debug":
+        forwarded = _strip_option(forwarded, "--timeout")
+    return args, forwarded
+
+
+###############################################################################
+def _strip_option(argv, option):
+    ###############################################################################
+    """
+    Remove an option that takes a value from argv.
+
+    >>> _strip_option(["-t", "s", "--timeout", "1:00:00", "-O", "m", "--timeout=5"], "--timeout")
+    ['-t', 's', '-O', 'm']
+    """
+    result = []
+    skip_next = False
+    for arg in argv:
+        if skip_next:
+            skip_next = False
+        elif arg == option:
+            skip_next = True
+        elif not arg.startswith(option + "="):
+            result.append(arg)
+    return result
 
 
 ###############################################################################
@@ -309,7 +465,7 @@ class _Job(object):
 ###############################################################################
 class Mover(object):
     ###############################################################################
-    def __init__(self, args, test_id_root, start_time):
+    def __init__(self, args, test_id_root, start_time, test_id=None):
         self._queue = args.mover_queue
         self._from_qos = set(q.strip() for q in args.mover_from_qos.split(",") if q.strip())
         self._max_jobs = args.mover_max_jobs
@@ -330,7 +486,15 @@ class Mover(object):
             r"\.(" + re.escape(test_id_root) + r"(\d{6}(?:\d{2})?)_(\d{6}))$"
         )
         self._not_before = time.strftime("%Y%m%d_%H%M%S", time.localtime(start_time - 300))
-        self.test_id = None
+        self.test_id = test_id  # found from the first own job if not known
+
+        # Set while this run builds in the queue: no run moves test jobs then
+        self.building = False
+        self._paused_for = None
+        # The user's jobs as of the last step (None if squeue failed), and
+        # the time just before squeue was called
+        self.last_jobs = None
+        self.last_jobs_time = 0
 
         self._limits_resolved = False
         self._queue_usable = True
@@ -377,6 +541,14 @@ class Mover(object):
 
     def _waiting_in_normal_queue(self, job):
         return job.state == "PD" and job.qos in self._from_qos and job.reason in _ELIGIBLE_REASONS
+
+    def resolve_limits(self, case_dir):
+        """Read the queue's limits from a case. Returns (walltime secs or None, max nodes)."""
+        from CIME.case import Case
+
+        with Case(case_dir, read_only=True) as case:
+            self._resolve_limits(case)
+        return (self._walltime if self._queue_usable else None), self._max_nodes
 
     def _resolve_limits(self, case):
         """Fill in node/walltime limits for the queue from config_batch.xml."""
@@ -492,9 +664,12 @@ class Mover(object):
     def _step(self):
         lock = self._locked()
         try:
+            self.last_jobs = None
+            listing_time = time.time()
             jobs = self._squeue()
             if jobs is None:
                 return
+            self.last_jobs, self.last_jobs_time = jobs, listing_time
             by_id = {j.id: j for j in jobs}
             now = time.time()
 
@@ -531,9 +706,26 @@ class Mover(object):
             }
             state["jobs"].update(mine)
 
+            # Runs building in the queue (builds go first: nobody moves then)
+            builders = state.setdefault("builders", {})
+            if self.building:
+                builders[self._me] = {"heartbeat": now, "test_id": self.test_id}
+            else:
+                builders.pop(self._me, None)
+            for who in list(builders):
+                if who not in state["movers"]:
+                    del builders[who]
+            paused_for = ", ".join(sorted(str(b.get("test_id")) for b in builders.values())) or None
+            if paused_for != self._paused_for:
+                if paused_for:
+                    logger.info(f"PAUSED: not moving test jobs while builds run in {self._queue} for {paused_for}")
+                else:
+                    logger.info(f"RESUMED: no builds in {self._queue} any more, moving test jobs")
+                self._paused_for = paused_for
+
             # Fill free slots, oldest submission first across all runs
             in_queue = sum(1 for j in jobs if j.qos == self._queue)
-            free = self._max_jobs - in_queue
+            free = 0 if paused_for else self._max_jobs - in_queue
             candidates = sorted(state["jobs"].items(), key=lambda kv: (kv[1]["submit"], kv[0]))
             for jid, entry in candidates:
                 if free <= 0:
@@ -593,12 +785,444 @@ class Mover(object):
             try:
                 state = self._read_state()
                 state["movers"].pop(self._me, None)
+                state.setdefault("builders", {}).pop(self._me, None)
                 state["jobs"] = {k: v for k, v in state["jobs"].items() if v.get("owner") != self._me}
                 self._write_state(state)
             finally:
                 lock.close()
         except Exception as e:
             logger.warning(f"WARNING: could not unregister from {self._statefile}: {e}")
+
+
+###############################################################################
+def _case_directives(case_dir):
+    ###############################################################################
+    """
+    The #SBATCH lines of a case's .case.test that also apply to a build job
+    (e.g. --constraint=cpu), without job-specific ones (nodes, time, name, ...).
+    """
+    keep = []
+    try:
+        with open(os.path.join(case_dir, ".case.test")) as fd:
+            for line in fd:
+                m = re.match(r"#SBATCH\s+(-{1,2}[A-Za-z][\w-]*)", line)
+                if m and m.group(1) not in _DROP_DIRECTIVES:
+                    keep.append(line.strip())
+    except OSError:
+        return None
+    return keep
+
+
+###############################################################################
+def _split(tests, ngroups):
+    ###############################################################################
+    """
+    Deal tests round-robin into ngroups non-empty groups.
+
+    >>> _split(["a", "b", "c", "d", "e"], 2)
+    [['a', 'c', 'e'], ['b', 'd']]
+    >>> _split(["a"], 3)
+    [['a']]
+    """
+    ngroups = max(1, min(ngroups, len(tests)))
+    return [tests[i::ngroups] for i in range(ngroups)]
+
+
+###############################################################################
+class _BuildJob(object):
+    ###############################################################################
+    def __init__(self, number, tests, rcfile, outfile):
+        self.number = number
+        self.tests = tests
+        self.rcfile = rcfile
+        self.outfile = outfile
+        self.submitted = time.time()
+        self.started = None
+        self.cancelled = False
+
+
+###############################################################################
+class DebugBuilder(object):
+    ###############################################################################
+    """
+    Builds the (already set up) tests of a test-id in successive 1-node jobs in
+    the mover's queue, submits each test to its normal queue once built, and
+    falls back to building the old way when that does not work out.
+    """
+
+    def __init__(self, args, mover, test_root, test_id, mach_name, compiler, create_test):
+        self._mover = mover
+        self._queue = args.mover_queue
+        self._njobs = args.mover_build_jobs
+        self._parallel = args.mover_build_parallel
+        self._margin = args.mover_build_margin
+        self._max_attempts = args.mover_build_max_attempts
+        self._max_pending = args.mover_build_max_pending
+        self._setup = args.mover_build_setup
+        self._extra = shlex.split(args.mover_build_sbatch_args or "")
+        self._batch_build = args.batch_build
+        self._fallback_parallel = args.parallel_jobs
+
+        self._test_root = test_root
+        self._test_id = test_id
+        self._mach_name = mach_name
+        self._compiler = compiler
+        self._create_test = create_test
+        self._work_dir = os.path.join(test_root, f"debug_build.{mach_name}_{compiler}.{test_id}")
+
+        self.tests = []
+        self._walltime = None
+        self._directives = []
+        self._project = None
+
+        self._jobs = {}  # job id -> _BuildJob, submitted and not yet seen finished
+        self._assigned = collections.Counter()  # test -> build jobs it was part of
+        self._given_up = set()  # real build failures
+        self._handed_off = set()  # submitted to run, or to the fallback
+        self._to_submit = []  # built, to be submitted to run
+        self._nsubmitted = 0
+        self._nsubmit_steps = 0
+        self._submit_errors = 0
+        self._broken_jobs = 0
+        self._refused_since = None
+        self._fallback_reason = None
+        self._fallback_proc = None
+        self._fallback_log = None
+        self.done = False
+
+    # ------------------------------------------------------------- helpers
+    def _test_dir(self, test):
+        return os.path.join(self._test_root, f"{test}.{self._test_id}")
+
+    def _state(self, test):
+        """'built', 'failed', 'unbuilt', or 'setup_failed'."""
+        from CIME.test_status import (
+            TestStatus,
+            CREATE_NEWCASE_PHASE,
+            XML_PHASE,
+            SETUP_PHASE,
+            SHAREDLIB_BUILD_PHASE,
+            MODEL_BUILD_PHASE,
+            TEST_PASS_STATUS,
+            TEST_FAIL_STATUS,
+        )
+
+        try:
+            ts = TestStatus(test_dir=self._test_dir(test), test_name=test)
+        except Exception:
+            return "setup_failed"
+        for phase in (CREATE_NEWCASE_PHASE, XML_PHASE, SETUP_PHASE):
+            if ts.get_status(phase) != TEST_PASS_STATUS:
+                return "setup_failed"
+        if ts.get_status(MODEL_BUILD_PHASE) == TEST_PASS_STATUS:
+            return "built"
+        if TEST_FAIL_STATUS in (ts.get_status(SHAREDLIB_BUILD_PHASE), ts.get_status(MODEL_BUILD_PHASE)):
+            return "failed"
+        return "unbuilt"
+
+    def _create_test_cmd(self, tests, *extra):
+        return [
+            self._create_test, "--use-existing", "-t", self._test_id,
+            "--test-root", self._test_root,
+            "--machine", self._mach_name, "--compiler", self._compiler,
+        ] + list(extra) + sorted(tests)
+
+    def _active_tests(self):
+        return set(t for job in self._jobs.values() for t in job.tests)
+
+    def _pool(self):
+        """Tests still to be built, not in an active build job."""
+        busy = self._active_tests() | self._handed_off | self._given_up | set(self._to_submit)
+        return [t for t in self.tests if t not in busy and self._state(t) in ("unbuilt", "failed")]
+
+    def _fall_back(self, reason):
+        if self._fallback_reason is None:
+            self._fallback_reason = reason
+            logger.warning(f"BUILD: falling back to building the old way: {reason}")
+
+    # ------------------------------------------------------------- setup
+    def prepare(self):
+        """Find the set-up tests and the build job settings."""
+        from CIME.case import Case
+
+        os.makedirs(self._work_dir, exist_ok=True)
+        try:
+            os.chmod(self._work_dir, 0o2775)
+        except OSError:
+            pass
+
+        suffix = "." + self._test_id
+        for path in sorted(glob.glob(os.path.join(self._test_root, f"*.{self._mach_name}_{self._compiler}*{suffix}"))):
+            if os.path.isfile(os.path.join(path, "TestStatus")):
+                self.tests.append(os.path.basename(path)[: -len(suffix)])
+
+        states = collections.Counter(self._state(t) for t in self.tests)
+        logger.info(
+            f"BUILD: {len(self.tests)} tests: " + ", ".join(f"{n} {s}" for s, n in sorted(states.items()))
+        )
+        for test in self.tests:
+            if self._state(test) == "setup_failed":
+                continue
+            self._walltime, _ = self._mover.resolve_limits(self._test_dir(test))
+            self._directives = _case_directives(self._test_dir(test)) or []
+            with Case(self._test_dir(test), read_only=True) as case:
+                self._project = case.get_value("PROJECT")
+            break
+
+        if self._setup is None:
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            setup = os.path.join(os.environ.get("SCRIPTROOT", here), "util", f"{self._mach_name}_setup.sh")
+            self._setup = setup if os.path.isfile(setup) else ""
+
+        if self._walltime is None:
+            self._fall_back(f"no walltime known for queue '{self._queue}'")
+        elif self._walltime - self._margin < 300:
+            self._fall_back(f"walltime {_hhmmss(self._walltime)} of '{self._queue}' too short to build")
+        else:
+            logger.info(
+                f"BUILD: building in up to {self._njobs} 1-node '{self._queue}' jobs at a time, "
+                f"create_test -j {self._parallel}, interrupted after "
+                f"{_hhmmss(self._walltime - self._margin)}; files in {self._work_dir}"
+            )
+
+    # ------------------------------------------------------------- build jobs
+    def _write_script(self, number, tests, rcfile):
+        path = os.path.join(self._work_dir, f"build_{number}.sh")
+        ct = self._create_test_cmd([], "--no-run", "-j", str(self._parallel))
+        lines = ["#!/bin/bash"] + self._directives + [
+            "umask 002",
+            f'echo "Build job $SLURM_JOB_ID on $(hostname) at $(date): {len(tests)} tests of {self._test_id}"',
+        ]
+        if self._setup:
+            lines.append(f"source {shlex.quote(self._setup)}")
+        lines += [
+            f"cd {shlex.quote(os.path.dirname(self._create_test))}",
+            f"timeout -s INT -k 120 {self._walltime - self._margin} "
+            + " ".join(shlex.quote(a) for a in ct)
+            + "".join(f" \\\n    {shlex.quote(t)}" for t in sorted(tests)),
+            "rc=$?",
+            f"echo $rc > {shlex.quote(rcfile)}.tmp && mv {shlex.quote(rcfile)}.tmp {shlex.quote(rcfile)}",
+            'echo "create_test exit $rc at $(date)"',
+        ]
+        with open(path, "w") as fd:
+            fd.write("\n".join(lines) + "\n")
+        os.chmod(path, 0o775)
+        return path
+
+    def _submit_job(self, tests):
+        """Returns 'ok', 'full' or 'error'."""
+        self._nsubmitted += 1
+        number = self._nsubmitted
+        rcfile = os.path.join(self._work_dir, f"build_{number}.rc")
+        outfile = os.path.join(self._work_dir, f"build_{number}.out")
+        script = self._write_script(number, tests, rcfile)
+        cmd = [
+            "sbatch", "--parsable", "-q", self._queue, "-N", "1",
+            "-t", _hhmmss(self._walltime), "-J", f"build.{self._test_id}.{number}", "-o", outfile,
+        ]
+        if self._project:
+            cmd.append(f"--account={self._project}")
+        cmd += self._extra + [script]
+        try:
+            out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            text, rc = out.stdout.strip(), out.returncode
+        except (OSError, subprocess.TimeoutExpired) as e:
+            text, rc = str(e), -1
+
+        if rc == 0:
+            jobid = text.splitlines()[-1].split(";")[0].strip()
+            self._jobs[jobid] = _BuildJob(number, tests, rcfile, outfile)
+            for test in tests:
+                self._assigned[test] += 1
+            self._refused_since = None
+            self._submit_errors = 0
+            logger.info(f"BUILD-SUBMITTED job {jobid} (#{number}): {len(tests)} tests, output {outfile}")
+            return "ok"
+        if _POLICY_RE.search(text):
+            now = time.time()
+            if self._refused_since is None:
+                self._refused_since = now
+                logger.info(f"BUILD: queue '{self._queue}' refused build job (full?), retrying later: {text}")
+            elif now - self._refused_since > self._max_pending:
+                self._fall_back(f"queue '{self._queue}' refused build jobs for more than {self._max_pending}s")
+            return "full"
+        self._submit_errors += 1
+        logger.warning(f"WARNING: submitting build job failed: {text}")
+        if self._submit_errors >= _MAX_BUILD_ERRORS:
+            self._fall_back(f"{self._submit_errors} failed build job submissions")
+        return "error"
+
+    def _dispatch(self):
+        free = self._njobs - len(self._jobs)
+        if free <= 0:
+            return
+        pool = [t for t in self._pool() if self._assigned[t] < self._max_attempts]
+        if not pool:
+            return
+        # Tests that did not finish before go first in each group
+        pool.sort(key=lambda t: (-self._assigned[t], t))
+        for group in _split(pool, free):
+            if self._submit_job(group) != "ok":
+                break
+
+    def _finish(self, jobid, job):
+        del self._jobs[jobid]
+        try:
+            with open(job.rcfile) as fd:
+                rc = int(fd.read().strip())
+        except (OSError, ValueError):
+            rc = None
+
+        from CIME.utils import TESTS_FAILED_ERR_CODE
+
+        if rc is None and job.started is None:
+            # Never ran (cancelled while pending, or failed to start)
+            for test in job.tests:
+                self._assigned[test] -= 1
+        interrupted = rc is None or rc in _TIMEOUT_EXIT_CODES
+        completed = rc in (0, TESTS_FAILED_ERR_CODE)
+
+        built, failed, left = [], [], []
+        for test in job.tests:
+            state = self._state(test)
+            if state == "built":
+                built.append(test)
+            elif state == "failed" and completed:
+                failed.append(test)
+            else:
+                left.append(test)
+        self._to_submit += built
+        self._given_up.update(failed)
+
+        took = "" if job.started is None else f" after {int(time.time() - job.started)}s"
+        logger.info(
+            f"BUILD-FINISHED job {jobid} (#{job.number}){took}: create_test exit "
+            f"{'unknown' if rc is None else rc}{' (interrupted)' if interrupted and job.started else ''}; "
+            f"built {len(built)}, failed {len(failed)}, not finished {len(left)}"
+        )
+        for test in failed:
+            logger.info(f"BUILD-FAILED {test} (not retried)")
+
+        if not interrupted and not completed:
+            self._broken_jobs += 1
+            logger.warning(f"WARNING: build job {jobid} ended unexpectedly, see {job.outfile}")
+            if self._broken_jobs >= _MAX_BROKEN_BUILD_JOBS:
+                self._fall_back(f"{self._broken_jobs} build jobs ended unexpectedly")
+
+    def _track(self, jobs, listing_time):
+        now = time.time()
+        by_id = {j.id: j for j in jobs}
+        for jobid, job in list(self._jobs.items()):
+            sjob = by_id.get(jobid)
+            if sjob is None:
+                if job.submitted < listing_time:  # gone, not just too new to be listed
+                    self._finish(jobid, job)
+            elif sjob.state == "R" and job.started is None:
+                job.started = now
+                logger.info(f"BUILD-STARTED job {jobid} (#{job.number}) after {int(now - job.submitted)}s in the queue")
+            elif sjob.state == "PD" and job.started is None and not job.cancelled:
+                if now - job.submitted > self._max_pending:
+                    self._fall_back(f"build job {jobid} waited more than {self._max_pending}s to start")
+                if self._fallback_reason is not None:
+                    # Its tests will be built the old way instead
+                    job.cancelled = True
+                    logger.info(f"BUILD: cancelling pending build job {jobid} (#{job.number})")
+                    subprocess.run(["scancel", jobid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # ------------------------------------------------------------- submit / fallback
+    def _submit_tests(self):
+        """Submit built tests to their normal queue with create_test --use-existing."""
+        tests, self._to_submit = sorted(set(self._to_submit)), []
+        self._handed_off.update(tests)
+        self._nsubmit_steps += 1
+        log = os.path.join(self._work_dir, f"submit_{self._nsubmit_steps}.log")
+        cmd = self._create_test_cmd(tests)
+        try:
+            with open(log, "w") as fd:
+                rc = subprocess.call(
+                    cmd, cwd=os.path.dirname(self._create_test), stdout=fd, stderr=subprocess.STDOUT, timeout=3600
+                )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            rc = str(e)
+        logger.info(f"SUBMITTED {len(tests)} built tests to their normal queue (create_test exit {rc}, log {log})")
+
+    def _start_fallback(self, tests):
+        extra = ["--batch-build"] if self._batch_build else []
+        if self._fallback_parallel is not None:
+            extra += ["-j", str(self._fallback_parallel)]
+        cmd = self._create_test_cmd(tests, *extra)
+        self._handed_off.update(tests)
+        self._fallback_log = os.path.join(self._work_dir, "fallback.log")
+        logger.warning(
+            f"BUILD-FALLBACK: building and submitting {len(tests)} tests with create_test "
+            f"({'batch builds' if self._batch_build else 'on this node'}), log {self._fallback_log}"
+        )
+        with open(self._fallback_log, "a") as fd:
+            self._fallback_proc = subprocess.Popen(
+                cmd, cwd=os.path.dirname(self._create_test), stdout=fd, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        self._mover.building = False  # the queue is not needed for building any more
+
+    # ------------------------------------------------------------- main step
+    def step(self):
+        if self.done:
+            return
+        if self._mover.last_jobs is not None:
+            self._track(self._mover.last_jobs, self._mover.last_jobs_time)
+        if self._to_submit:
+            self._submit_tests()
+        if self._fallback_reason is None:
+            self._dispatch()
+        if self._jobs:
+            return
+
+        pool = self._pool()
+        if pool:
+            if self._fallback_reason is None:
+                if any(self._assigned[t] < self._max_attempts for t in pool):
+                    return  # the queue refused the next build job; retry
+                self._fall_back(f"{len(pool)} tests still not built after {self._max_attempts} build jobs each")
+            self._start_fallback(pool)
+
+        if self._fallback_proc is not None and self._fallback_proc.poll() is None:
+            return
+        if self._fallback_proc is not None:
+            logger.info(f"BUILD-FALLBACK: create_test finished with code {self._fallback_proc.returncode}")
+
+        self.done = True
+        self._mover.building = False
+        states = collections.Counter(self._state(t) for t in self.tests)
+        logger.info(
+            f"BUILD: done: {self._nsubmitted} build jobs; "
+            + ", ".join(f"{n} {s}" for s, n in sorted(states.items()))
+            + f"; {len(self._given_up)} build failures"
+            + (f"; fell back: {self._fallback_reason}" if self._fallback_reason else "")
+        )
+
+    def cancel(self):
+        """Cancel build jobs and stop the fallback (on signal or timeout)."""
+        for jobid in list(self._jobs):
+            logger.warning(f"Cancelling build job {jobid}")
+            subprocess.run(["scancel", jobid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._jobs = {}
+        if self._fallback_proc is not None:
+            _kill_process_group(self._fallback_proc)
+        self._mover.building = False
+
+
+###############################################################################
+def _kill_process_group(proc):
+    ###############################################################################
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 ###############################################################################
@@ -630,6 +1254,31 @@ def _add_log_file(log_dir):
 
 
 ###############################################################################
+def _run_with_mover(cmd, mover, poll):
+    ###############################################################################
+    """Run cmd (jenkins_script) to the end, moving jobs meanwhile. Returns its exit code."""
+    logger.info("Running: " + " ".join(cmd))
+    proc = subprocess.Popen(cmd)
+    # jenkins_script and its children get Ctrl-C/Jenkins' signals themselves
+    # and clean up their jobs; we just stop moving and wait for them.
+    while proc.poll() is None:
+        if not _SIGNAL_RECEIVED:
+            mover.step()
+        deadline = time.time() + poll
+        while proc.poll() is None and time.time() < deadline:
+            time.sleep(1)
+    return proc.returncode
+
+
+###############################################################################
+def _sleep(poll, stop=None):
+    ###############################################################################
+    deadline = time.time() + poll
+    while time.time() < deadline and not _SIGNAL_RECEIVED and not (stop and stop()):
+        time.sleep(1)
+
+
+###############################################################################
 def main(argv):
     ###############################################################################
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
@@ -647,8 +1296,9 @@ def main(argv):
 
     args, forwarded = parse_command_line(argv[1:], default_baseline)
 
-    # Same test-id root as jenkins_generic_job
+    # Same naming as jenkins_generic_job
     machine = Machines(machine=args.machine)
+    mach_name = machine.get_machine_name()
     test_suite = args.test_suite or machine.get_value("TESTS")
     if args.jenkins_id is not None:
         test_id_root = args.jenkins_id
@@ -657,34 +1307,160 @@ def main(argv):
 
     start = time.time()
     _add_log_file(args.mover_log_dir)
-    logger.info(
-        f"Debug mover for {test_suite} on {machine.get_machine_name()}: test-id {test_id_root}<timestamp>, "
-        f"moving from {args.mover_from_qos} to {args.mover_queue}"
-    )
-
-    mover = Mover(args, test_id_root, start)
-
-    cmd = [jenkins_script] + forwarded
-    logger.info("Running: " + " ".join(cmd))
-    proc = subprocess.Popen(cmd)
-
-    # jenkins_script and its children get Ctrl-C/Jenkins' signals themselves
-    # and clean up their jobs; we just stop moving and wait for them.
     signal.signal(signal.SIGTERM, _signal_handler)
     signal.signal(signal.SIGINT, _signal_handler)
 
+    if args.mover_build == "jenkins":
+        logger.info(
+            f"Debug mover for {test_suite} on {mach_name}: test-id {test_id_root}<timestamp>, "
+            f"moving from {args.mover_from_qos} to {args.mover_queue}"
+        )
+        mover = Mover(args, test_id_root, start)
+        try:
+            rc = _run_with_mover([jenkins_script] + forwarded, mover, args.mover_poll)
+        finally:
+            mover.unregister()
+        logger.info(f"jenkins_script finished with code {rc}; moved {len(mover._moved)} jobs")
+        return rc
+
+    return _main_debug_build(args, forwarded, machine, test_suite, test_id_root, start, jenkins_script)
+
+
+###############################################################################
+def _main_debug_build(args, forwarded, machine, test_suite, test_id_root, start, jenkins_script):
+    ###############################################################################
+    """Set up on this node, build in the mover's queue, submit, then wait with jenkins_script."""
+    import CIME.utils
+    from CIME.jenkins_generic_job import handle_old_test_data, cleanup_queue
+
     try:
-        while proc.poll() is None:
-            if not _SIGNAL_RECEIVED:
+        timeout = CIME.utils.convert_to_seconds(args.timeout)
+    except (ValueError, CIME.utils.CIMEError):
+        sys.exit("ERROR: --timeout must be raw seconds or HH:MM:SS")
+    deadline = None if timeout == 0 else start + timeout
+
+    def time_left():
+        return None if deadline is None else int(deadline - time.time())
+
+    def out_of_time():
+        tl = time_left()
+        return tl is not None and tl <= 0
+
+    mach_name = machine.get_machine_name()
+    compiler = args.compiler or machine.get_default_compiler()
+    scratch_root = args.scratch_root or machine.get_value("CIME_OUTPUT_ROOT")
+    test_root = os.path.join(scratch_root, "J")
+    real_baseline_name = args.override_baseline_name or args.baseline_name
+    if args.jenkins_id is not None:
+        test_id = f"{test_id_root}{CIME.utils.get_timestamp('%y%m%d_%H%M%S')}"
+    else:
+        test_id = f"{test_id_root}{CIME.utils.get_timestamp()}"
+    create_test = os.path.join(CIME.utils.get_scripts_root(), "create_test")
+
+    logger.info(
+        f"Debug build + mover for {test_suite} on {mach_name} ({compiler}): test-id {test_id}, "
+        f"building in {args.mover_queue}, moving tests from {args.mover_from_qos} to {args.mover_queue}"
+    )
+    os.makedirs(test_root, exist_ok=True)
+
+    mover = Mover(args, test_id_root, start, test_id=test_id)
+    mover.building = True  # from the start, so other runs keep the queue free for our builds
+    builder = None
+    archiver = threading.Thread(
+        target=handle_old_test_data,
+        daemon=True,
+        args=(machine, compiler, test_id_root, scratch_root, test_root, test_id),
+    )
+    archiver.start()
+
+    try:
+        #
+        # Setup: create and set up all cases on this node
+        #
+        ct = [
+            create_test, test_suite,
+            "--test-root", test_root, "-t", test_id,
+            "--machine", mach_name, "--compiler", compiler,
+            "--no-build",
+        ]
+        if args.generate_baselines:
+            ct += ["-g", "-b", real_baseline_name]
+        elif args.baseline_compare:
+            ct += ["-c", "-b", real_baseline_name]
+        if scratch_root != machine.get_value("CIME_OUTPUT_ROOT"):
+            ct.append(f"--output-root={scratch_root}")
+        if args.parallel_jobs is not None:
+            ct += ["-j", str(args.parallel_jobs)]
+        if args.walltime is not None:
+            ct += ["--walltime", args.walltime]
+        if args.baseline_root is not None:
+            ct += ["--baseline-root", args.baseline_root]
+        if args.pes_file is not None:
+            ct += ["--pesfile", args.pes_file]
+        if args.queue is not None:
+            ct += ["--queue", args.queue]
+        if args.save_timing:
+            ct.append("--save-timing")
+        if args.driver is not None:
+            ct += ["--driver", args.driver]
+
+        logger.info("SETUP: running: " + " ".join(ct))
+        setup = subprocess.Popen(ct, cwd=os.path.dirname(create_test), start_new_session=True)
+        while setup.poll() is None and not _SIGNAL_RECEIVED and not out_of_time():
+            mover.step()
+            _sleep(args.mover_poll, lambda: setup.poll() is not None)
+        if setup.poll() is None:
+            logger.warning("Stopping create_test (setup)")
+            _kill_process_group(setup)
+        logger.info(f"SETUP: create_test finished with code {setup.returncode}")
+
+        #
+        # Build in the queue, submitting tests as they get built
+        #
+        if not _SIGNAL_RECEIVED and not out_of_time():
+            builder = DebugBuilder(args, mover, test_root, test_id, mach_name, compiler, create_test)
+            builder.prepare()
+            while not builder.done and not _SIGNAL_RECEIVED and not out_of_time():
                 mover.step()
-            deadline = time.time() + args.mover_poll
-            while proc.poll() is None and time.time() < deadline:
-                time.sleep(1)
+                builder.step()
+                if not builder.done:
+                    _sleep(args.mover_poll)
+
+        if _SIGNAL_RECEIVED or out_of_time():
+            logger.warning("Stopping: " + ("signal received" if _SIGNAL_RECEIVED else "time budget exhausted"))
+            if builder is not None:
+                builder.cancel()
+            mover.building = False
+            if _SIGNAL_RECEIVED:
+                logger.warning(f"Cancelling outstanding batch jobs for test id {test_id}")
+                cleanup_queue(test_root, test_id)
+                return CIME.utils.TESTS_FAILED_ERR_CODE
+
+        #
+        # Wait for the results and report to CDash (and clean up on timeout),
+        # moving test jobs meanwhile
+        #
+        tl = time_left()
+        cmd = [jenkins_script] + forwarded + [
+            "--use-existing-test-id", test_id,
+            "--timeout", "0" if tl is None else str(max(tl, 1)),
+        ]
+        logger.info("WAIT: waiting and CDash reporting continue in jenkins_script's JENKINS_<date> log")
+        rc = _run_with_mover(cmd, mover, args.mover_poll)
+        logger.info(f"jenkins_script finished with code {rc}; moved {len(mover._moved)} jobs")
     finally:
         mover.unregister()
 
-    logger.info(f"jenkins_script finished with code {proc.returncode}; moved {len(mover._moved)} jobs")
-    return proc.returncode
+    # Like jenkins_generic_job, give the archiver whatever budget is left
+    if archiver.is_alive() and not _SIGNAL_RECEIVED:
+        tl = time_left()
+        if tl is None or tl > 0:
+            logger.info("TEST ARCHIVER: Waiting for archiver thread")
+            archiver.join(timeout=tl)
+        if archiver.is_alive():
+            logger.warning("TEST ARCHIVER: gave up waiting; old test data will be handled by the next run")
+
+    return rc
 
 
 if __name__ == "__main__":
