@@ -28,13 +28,19 @@ fi
 # Drop-in replacement for RUNSCRIPT that feeds test jobs into a queue with a
 # per-user job limit (e.g. debug). See util/throttled_jenkins_job.py
 PATH_TO_THROTTLED=$SCRIPTROOT/util/throttled_jenkins_job.py
+# Drop-in replacement for RUNSCRIPT that submits test jobs normally and moves
+# pending ones into a queue with a per-user job limit (e.g. debug) as slots
+# become available. See util/debug_mover_jenkins_job.py
+PATH_TO_MOVER=$SCRIPTROOT/util/debug_mover_jenkins_job.py
 
 if [ -z "$DEBUG" ]; then
   export RUNSCRIPT=$PATH_TO_JENKINS
   export THROTTLED_RUNSCRIPT=$PATH_TO_THROTTLED
+  export MOVER_RUNSCRIPT=$PATH_TO_MOVER
 else
   export RUNSCRIPT="echo $PATH_TO_JENKINS"
   export THROTTLED_RUNSCRIPT="echo $PATH_TO_THROTTLED"
+  export MOVER_RUNSCRIPT="echo $PATH_TO_MOVER"
 fi
 chmod -R a+rX $E3SMREPO || echo "Some chmods failed"
 

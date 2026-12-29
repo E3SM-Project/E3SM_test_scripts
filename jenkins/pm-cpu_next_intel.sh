@@ -6,5 +6,6 @@ export CIME_MACHINE=pm-cpu
 export SCREAM_MACHINE=$CIME_MACHINE
 source $SCRIPTROOT/util/setup_common.sh
 
-# Feed test jobs into the debug queue as slots free up instead of regular
-$THROTTLED_RUNSCRIPT -t e3sm_integration --batch-build --compiler=intel -O master --baseline-compare
+# Build in successive debug jobs, submit tests to regular and move them to
+# debug as slots free up (--batch-build is only used if the debug builds fall back)
+$MOVER_RUNSCRIPT -t e3sm_integration --batch-build --compiler=intel -O master --baseline-compare
