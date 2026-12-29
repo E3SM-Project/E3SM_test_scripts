@@ -850,7 +850,7 @@ class DebugBuilder(object):
     falls back to building the old way when that does not work out.
     """
 
-    def __init__(self, args, mover, test_root, test_id, mach_name, compiler, create_test):
+    def __init__(self, args, mover, test_root, test_id, mach_name, compiler, create_test, baseline_args=()):
         self._mover = mover
         self._queue = args.mover_queue
         self._njobs = args.mover_build_jobs
@@ -868,6 +868,10 @@ class DebugBuilder(object):
         self._mach_name = mach_name
         self._compiler = compiler
         self._create_test = create_test
+        # create_test --use-existing needs the same -c/-g -b as the setup: the
+        # case directories are <test>.C.<test-id> (G for generate) then
+        self._baseline_args = list(baseline_args)
+        self._dirs = {}  # test name -> case directory
         self._work_dir = os.path.join(test_root, f"debug_build.{mach_name}_{compiler}.{test_id}")
 
         self.tests = []
@@ -892,7 +896,7 @@ class DebugBuilder(object):
 
     # ------------------------------------------------------------- helpers
     def _test_dir(self, test):
-        return os.path.join(self._test_root, f"{test}.{self._test_id}")
+        return self._dirs[test]
 
     def _state(self, test):
         """'built', 'failed', 'unbuilt', or 'setup_failed'."""
@@ -909,10 +913,12 @@ class DebugBuilder(object):
 
         try:
             ts = TestStatus(test_dir=self._test_dir(test), test_name=test)
-        except Exception:
-            return "setup_failed"
+        except Exception as e:
+            # Let create_test sort it out rather than silently dropping the test
+            logger.warning(f"WARNING: cannot read TestStatus of {test}: {e}")
+            return "unbuilt"
         for phase in (CREATE_NEWCASE_PHASE, XML_PHASE, SETUP_PHASE):
-            if ts.get_status(phase) != TEST_PASS_STATUS:
+            if ts.get_status(phase) == TEST_FAIL_STATUS:
                 return "setup_failed"
         if ts.get_status(MODEL_BUILD_PHASE) == TEST_PASS_STATUS:
             return "built"
@@ -925,7 +931,7 @@ class DebugBuilder(object):
             self._create_test, "--use-existing", "-t", self._test_id,
             "--test-root", self._test_root,
             "--machine", self._mach_name, "--compiler", self._compiler,
-        ] + list(extra) + sorted(tests)
+        ] + self._baseline_args + list(extra) + sorted(tests)
 
     def _active_tests(self):
         return set(t for job in self._jobs.values() for t in job.tests)
@@ -944,6 +950,7 @@ class DebugBuilder(object):
     def prepare(self):
         """Find the set-up tests and the build job settings."""
         from CIME.case import Case
+        from CIME.test_status import TestStatus
 
         os.makedirs(self._work_dir, exist_ok=True)
         try:
@@ -953,8 +960,15 @@ class DebugBuilder(object):
 
         suffix = "." + self._test_id
         for path in sorted(glob.glob(os.path.join(self._test_root, f"*.{self._mach_name}_{self._compiler}*{suffix}"))):
-            if os.path.isfile(os.path.join(path, "TestStatus")):
-                self.tests.append(os.path.basename(path)[: -len(suffix)])
+            if not os.path.isfile(os.path.join(path, "TestStatus")):
+                continue
+            try:
+                test = TestStatus(test_dir=path).get_name()
+            except Exception as e:
+                logger.warning(f"WARNING: cannot read {path}/TestStatus: {e}")
+                continue
+            self._dirs[test] = path
+            self.tests.append(test)
 
         states = collections.Counter(self._state(t) for t in self.tests)
         logger.info(
@@ -966,7 +980,10 @@ class DebugBuilder(object):
             self._walltime, _ = self._mover.resolve_limits(self._test_dir(test))
             self._directives = _case_directives(self._test_dir(test)) or []
             with Case(self._test_dir(test), read_only=True) as case:
-                self._project = case.get_value("PROJECT")
+                try:
+                    self._project = case.get_value("PROJECT", subgroup="case.test")
+                except Exception as e:
+                    logger.warning(f"WARNING: cannot get PROJECT of {test}, using sbatch's default account: {e}")
             break
 
         if self._setup is None:
@@ -1418,7 +1435,16 @@ def _main_debug_build(args, forwarded, machine, test_suite, test_id_root, start,
         # Build in the queue, submitting tests as they get built
         #
         if not _SIGNAL_RECEIVED and not out_of_time():
-            builder = DebugBuilder(args, mover, test_root, test_id, mach_name, compiler, create_test)
+            baseline_args = []
+            if args.generate_baselines:
+                baseline_args = ["-g", "-b", real_baseline_name]
+            elif args.baseline_compare:
+                baseline_args = ["-c", "-b", real_baseline_name]
+            if args.baseline_root is not None:
+                baseline_args += ["--baseline-root", args.baseline_root]
+            builder = DebugBuilder(
+                args, mover, test_root, test_id, mach_name, compiler, create_test, baseline_args
+            )
             builder.prepare()
             while not builder.done and not _SIGNAL_RECEIVED and not out_of_time():
                 mover.step()
