@@ -944,9 +944,9 @@ class DebugBuilder(object):
     def _group_of(self, test):
         return self._group.get(test, test)
 
-    def _busy_groups(self):
-        """Build groups with a test still being built or still to be built."""
-        busy = self._active_tests() | set(self._pool())
+    def _busy_groups(self, pool):
+        """Build groups with a test still being built or still to be built (pool from _pool())."""
+        busy = self._active_tests() | set(pool)
         if self._fallback_proc is not None and self._fallback_proc.poll() is None:
             busy |= self._fallback_tests
         return set(self._group_of(t) for t in busy)
@@ -988,7 +988,16 @@ class DebugBuilder(object):
                 with Case(path, read_only=True) as case:
                     self._group[test] = os.path.normpath(case.get_value("EXEROOT"))
             except Exception as e:
-                logger.warning(f"WARNING: cannot get EXEROOT of {test}, building it on its own: {e}")
+                # Its EXEROOT may still be shared on disk with tests in another
+                # build job, so do not guess
+                self._fall_back(f"cannot get EXEROOT of {test} to find its build group: {e}")
+
+        leader_suite = self._named_leader_suite()
+        if leader_suite is not None:
+            self._fall_back(
+                f"share suite '{leader_suite}' names a build leader, so create_test would refuse "
+                "the partial build groups of retries"
+            )
 
         states = collections.Counter(self._state(t) for t in self.tests)
         sizes = collections.Counter(self._group_of(t) for t in self.tests)
@@ -1023,6 +1032,28 @@ class DebugBuilder(object):
                 f"create_test -j {self._parallel}, interrupted after "
                 f"{_hhmmss(self._walltime - self._margin)}; files in {self._work_dir}"
             )
+
+    def _named_leader_suite(self):
+        """
+        A share suite with these tests that names its build leader ("share":
+        "<test>"), or None. CIME's get_build_groups() fails the whole
+        create_test if such a leader is not among the tests given, which
+        happens when a retry or the fallback gets only part of a build group.
+        """
+        try:
+            from CIME.get_tests import get_test_suites, get_test_data, suite_has_test
+        except ImportError:
+            return None
+        for suite in get_test_suites():
+            try:
+                if not isinstance(get_test_data(suite)[2], str):
+                    continue
+                if any(suite_has_test(suite, t, skip_inherit=True) for t in self.tests):
+                    return suite
+            except Exception as e:
+                logger.warning(f"WARNING: cannot check share suite {suite}: {e}")
+                return suite
+        return None
 
     # ------------------------------------------------------------- build jobs
     def _write_script(self, number, tests, rcfile):
@@ -1091,14 +1122,14 @@ class DebugBuilder(object):
             self._fall_back(f"{self._submit_errors} failed build job submissions")
         return "error"
 
-    def _dispatch(self):
+    def _dispatch(self, pool):
         free = self._njobs - len(self._jobs)
         if free <= 0:
             return
         # Never split a build group, nor build it while part of it is still building
         active = set(self._group_of(t) for t in self._active_tests())
         groups = collections.defaultdict(list)
-        for test in self._pool():
+        for test in pool:
             if self._assigned[test] < self._max_attempts and self._group_of(test) not in active:
                 groups[self._group_of(test)].append(test)
         if not groups:
@@ -1175,11 +1206,11 @@ class DebugBuilder(object):
                     subprocess.run(["scancel", jobid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # ------------------------------------------------------------- submit / fallback
-    def _submit_tests(self):
+    def _submit_tests(self, pool):
         """Submit built tests to their normal queue with create_test --use-existing."""
         # Hold tests whose shared EXEROOT may still be (re)built by another test
         # of their build group, so that build does not touch a running executable
-        busy = self._busy_groups()
+        busy = self._busy_groups(pool)
         tests = sorted(set(t for t in self._to_submit if self._group_of(t) not in busy))
         self._to_submit = [t for t in self._to_submit if t not in tests]
         if not tests:
@@ -1222,27 +1253,29 @@ class DebugBuilder(object):
             return
         if self._mover.last_jobs is not None:
             self._track(self._mover.last_jobs, self._mover.last_jobs_time)
+        pool = self._pool()  # reads every TestStatus, so once per step
         if self._to_submit:
-            self._submit_tests()
+            self._submit_tests(pool)
         if self._fallback_reason is None:
-            self._dispatch()
+            self._dispatch(pool)
         if self._jobs:
             return
 
-        pool = self._pool()
+        # Nothing was dispatched, so the pool is unchanged
         if pool:
             if self._fallback_reason is None:
                 if any(self._assigned[t] < self._max_attempts for t in pool):
                     return  # the queue refused the next build job; retry
                 self._fall_back(f"{len(pool)} tests still not built after {self._max_attempts} build jobs each")
             self._start_fallback(pool)
+            pool = []  # handed off to the fallback
 
         if self._fallback_proc is not None and self._fallback_proc.poll() is None:
             return
         if self._fallback_proc is not None:
             logger.info(f"BUILD-FALLBACK: create_test finished with code {self._fallback_proc.returncode}")
         if self._to_submit:
-            self._submit_tests()
+            self._submit_tests(pool)
             if self._to_submit:
                 return
 
