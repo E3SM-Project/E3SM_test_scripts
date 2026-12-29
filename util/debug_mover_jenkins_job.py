@@ -817,7 +817,7 @@ def _case_directives(case_dir):
 def _split(tests, ngroups):
     ###############################################################################
     """
-    Deal tests round-robin into ngroups non-empty groups.
+    Deal tests (or anything else) round-robin into ngroups non-empty groups.
 
     >>> _split(["a", "b", "c", "d", "e"], 2)
     [['a', 'c', 'e'], ['b', 'd']]
@@ -872,6 +872,10 @@ class DebugBuilder(object):
         # case directories are <test>.C.<test-id> (G for generate) then
         self._baseline_args = list(baseline_args)
         self._dirs = {}  # test name -> case directory
+        # test name -> its EXEROOT. Tests that share an executable (E3SM
+        # share_exes) share an EXEROOT, and only one create_test may build it at
+        # a time, so such a build group always goes to one build job together.
+        self._group = {}
         self._work_dir = os.path.join(test_root, f"debug_build.{mach_name}_{compiler}.{test_id}")
 
         self.tests = []
@@ -891,6 +895,7 @@ class DebugBuilder(object):
         self._refused_since = None
         self._fallback_reason = None
         self._fallback_proc = None
+        self._fallback_tests = set()
         self._fallback_log = None
         self.done = False
 
@@ -936,6 +941,16 @@ class DebugBuilder(object):
     def _active_tests(self):
         return set(t for job in self._jobs.values() for t in job.tests)
 
+    def _group_of(self, test):
+        return self._group.get(test, test)
+
+    def _busy_groups(self):
+        """Build groups with a test still being built or still to be built."""
+        busy = self._active_tests() | set(self._pool())
+        if self._fallback_proc is not None and self._fallback_proc.poll() is None:
+            busy |= self._fallback_tests
+        return set(self._group_of(t) for t in busy)
+
     def _pool(self):
         """Tests still to be built, not in an active build job."""
         busy = self._active_tests() | self._handed_off | self._given_up | set(self._to_submit)
@@ -969,10 +984,17 @@ class DebugBuilder(object):
                 continue
             self._dirs[test] = path
             self.tests.append(test)
+            try:
+                with Case(path, read_only=True) as case:
+                    self._group[test] = os.path.normpath(case.get_value("EXEROOT"))
+            except Exception as e:
+                logger.warning(f"WARNING: cannot get EXEROOT of {test}, building it on its own: {e}")
 
         states = collections.Counter(self._state(t) for t in self.tests)
+        sizes = collections.Counter(self._group_of(t) for t in self.tests)
         logger.info(
             f"BUILD: {len(self.tests)} tests: " + ", ".join(f"{n} {s}" for s, n in sorted(states.items()))
+            + f"; {len(sizes)} build groups (largest {max(sizes.values(), default=0)} tests)"
         )
         for test in self.tests:
             if self._state(test) == "setup_failed":
@@ -1073,13 +1095,19 @@ class DebugBuilder(object):
         free = self._njobs - len(self._jobs)
         if free <= 0:
             return
-        pool = [t for t in self._pool() if self._assigned[t] < self._max_attempts]
-        if not pool:
+        # Never split a build group, nor build it while part of it is still building
+        active = set(self._group_of(t) for t in self._active_tests())
+        groups = collections.defaultdict(list)
+        for test in self._pool():
+            if self._assigned[test] < self._max_attempts and self._group_of(test) not in active:
+                groups[self._group_of(test)].append(test)
+        if not groups:
             return
-        # Tests that did not finish before go first in each group
-        pool.sort(key=lambda t: (-self._assigned[t], t))
-        for group in _split(pool, free):
-            if self._submit_job(group) != "ok":
+        # Deal whole build groups (one model build each) round-robin over the
+        # jobs, groups that did not finish before first
+        order = sorted(groups.values(), key=lambda g: (-max(self._assigned[t] for t in g), min(g)))
+        for chunk in _split(order, free):
+            if self._submit_job([t for group in chunk for t in group]) != "ok":
                 break
 
     def _finish(self, jobid, job):
@@ -1149,7 +1177,13 @@ class DebugBuilder(object):
     # ------------------------------------------------------------- submit / fallback
     def _submit_tests(self):
         """Submit built tests to their normal queue with create_test --use-existing."""
-        tests, self._to_submit = sorted(set(self._to_submit)), []
+        # Hold tests whose shared EXEROOT may still be (re)built by another test
+        # of their build group, so that build does not touch a running executable
+        busy = self._busy_groups()
+        tests = sorted(set(t for t in self._to_submit if self._group_of(t) not in busy))
+        self._to_submit = [t for t in self._to_submit if t not in tests]
+        if not tests:
+            return
         self._handed_off.update(tests)
         self._nsubmit_steps += 1
         log = os.path.join(self._work_dir, f"submit_{self._nsubmit_steps}.log")
@@ -1169,6 +1203,7 @@ class DebugBuilder(object):
             extra += ["-j", str(self._fallback_parallel)]
         cmd = self._create_test_cmd(tests, *extra)
         self._handed_off.update(tests)
+        self._fallback_tests = set(tests)
         self._fallback_log = os.path.join(self._work_dir, "fallback.log")
         logger.warning(
             f"BUILD-FALLBACK: building and submitting {len(tests)} tests with create_test "
@@ -1206,6 +1241,10 @@ class DebugBuilder(object):
             return
         if self._fallback_proc is not None:
             logger.info(f"BUILD-FALLBACK: create_test finished with code {self._fallback_proc.returncode}")
+        if self._to_submit:
+            self._submit_tests()
+            if self._to_submit:
+                return
 
         self.done = True
         self._mover.building = False
